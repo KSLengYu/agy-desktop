@@ -272,41 +272,47 @@ function isWindowNotFound(resp) {
 
 async function callGeminiInteractions({ apiBase, apiKey, body, timeoutMs }) {
   const url = `${apiBase}/v1/interactions`;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), Math.max(5000, timeoutMs));
-  try {
-    const resp = await fetch(url, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-goog-api-key": apiKey
-      },
-      body: JSON.stringify(body),
-      signal: controller.signal
-    });
-    const text = await resp.text();
-    let json = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Math.max(5000, timeoutMs));
     try {
-      json = text ? JSON.parse(text) : null;
-    } catch {
-      json = null;
-    }
-    if (!resp.ok) {
-      const errMsg = json?.error?.message || json?.message || text.slice(0, 300) || `HTTP ${resp.status}`;
-      const err = new Error(`Gemini Interactions API error (${resp.status}): ${errMsg}`);
-      err.code = `gemini_http_${resp.status}`;
+      const resp = await fetch(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": apiKey
+        },
+        body: JSON.stringify(body),
+        signal: controller.signal
+      });
+      const text = await resp.text();
+      let json = null;
+      try {
+        json = text ? JSON.parse(text) : null;
+      } catch {
+        json = null;
+      }
+      if (!resp.ok) {
+        if (resp.status === 503 && attempt === 0) {
+          await sleep(600);
+          continue;
+        }
+        const errMsg = json?.error?.message || json?.message || text.slice(0, 300) || `HTTP ${resp.status}`;
+        const err = new Error(`Gemini Interactions API error (${resp.status}): ${errMsg}`);
+        err.code = `gemini_http_${resp.status}`;
+        throw err;
+      }
+      return json || {};
+    } catch (err) {
+      if (err && err.name === "AbortError") {
+        const timeoutErr = new Error(`Gemini Interactions API timeout after ${timeoutMs}ms`);
+        timeoutErr.code = "timeout";
+        throw timeoutErr;
+      }
       throw err;
+    } finally {
+      clearTimeout(timer);
     }
-    return json || {};
-  } catch (err) {
-    if (err && err.name === "AbortError") {
-      const timeoutErr = new Error(`Gemini Interactions API timeout after ${timeoutMs}ms`);
-      timeoutErr.code = "timeout";
-      throw timeoutErr;
-    }
-    throw err;
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -315,7 +321,7 @@ async function captureFrame(callDaemon, state) {
     const winParams = {
       include_popups: true,
       max_dimension: 1024,
-      quality: 0.70,
+      format: "png",
       grid: false,
       annotate: false,
       return_image: true
@@ -341,7 +347,7 @@ async function captureFrame(callDaemon, state) {
   const dispResp = await callDaemon("screenshot", {
     display: 0,
     max_dimension: 1280,
-    quality: 0.68,
+    format: "png",
     grid: false,
     annotate: false,
     return_image: true
@@ -658,7 +664,7 @@ export async function runAutopilot(params = {}, callDaemon) {
             {
               type: "image",
               data: postShot.base64_jpeg,
-              mime_type: "image/jpeg"
+              mime_type: "image/png"
             }
           ]
         }
@@ -669,7 +675,7 @@ export async function runAutopilot(params = {}, callDaemon) {
       state.lastScreenshotPath = initialShot.path;
       nextInput = [
         { type: "text", text: goal },
-        { type: "image", data: initialShot.base64_jpeg, mime_type: "image/jpeg" }
+        { type: "image", data: initialShot.base64_jpeg, mime_type: "image/png" }
       ];
     }
 
@@ -790,7 +796,7 @@ export async function runAutopilot(params = {}, callDaemon) {
         const items = [{ type: "text", text: JSON.stringify(result) }];
         // Attach the fresh screenshot once (on the last result of the turn) to avoid duplicating image tokens
         if (idx === callResults.length - 1) {
-          items.push({ type: "image", data: shot.base64_jpeg, mime_type: "image/jpeg" });
+          items.push({ type: "image", data: shot.base64_jpeg, mime_type: "image/png" });
         }
         return {
           type: "function_result",

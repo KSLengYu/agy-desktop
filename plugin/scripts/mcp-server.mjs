@@ -7,7 +7,7 @@ import { runAutopilot, getAutopilotStatus } from "./autopilot.mjs";
 
 const SERVER_INFO = {
   name: "agy-desktop",
-  version: "0.3.0"
+  version: "0.3.1"
 };
 
 const SUPPORTED_PROTOCOL_VERSIONS = new Set([

@@ -132,6 +132,7 @@ final class Dispatcher {
                 region: region,
                 maxDimension: params.int("max_dimension") ?? 960,
                 quality: params.double("quality") ?? 0.65,
+                format: params.string("format") ?? "jpeg",
                 includePopups: params.bool("include_popups") ?? true,
                 grid: params.bool("grid") ?? false,
                 ocr: params.string("ocr") ?? "auto",

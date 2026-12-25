@@ -20,6 +20,11 @@ bash scripts/install.sh
 - 辅助功能（`Accessibility`）：读取控件树、发送点击与按键、监听 `⌃⌥Esc` 急停热键。
 - 屏幕录制（`Screen Recording`）：通过 `ScreenCaptureKit` 抓取窗口和区域截图。
 
+## v0.3.1 改动
+
+- 截图接口支持可选 `format: "png"`（常规 `desktop_screenshot` 仍默认 JPEG）；`desktop_autopilot` 改用 `image/png` 满足 Gemini Computer Use 模型 `function_result` 校验。
+- `desktop_autopilot` 请求遇到临时 HTTP `503` 时自动等待 `600ms` 重试一次。
+
 ## v0.3.0 改动
 
 - 新增 **`desktop_autopilot`**：在一次 MCP 调用内直连 Gemini Interactions API（`/v1/interactions`，默认 `gemini-helium`，`tools: [{ type: "computer_use", environment: "desktop" }]` + `open_app` / `yield_to_user`），通过 `previous_interaction_id` 串联多步，直接在本地驱动 `AgyDesktop` 执行 17 类桌面指令，顶部 HUD 实时显示当前 `intent`。

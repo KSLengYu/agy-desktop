@@ -1,7 +1,7 @@
 {
   "name": "agy-desktop",
   "displayName": "Agy Desktop",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "author": "KSLengYu",
   "repository": "https://github.com/KSLengYu/agy-desktop",
   "description": "Native macOS Computer Use for Antigravity: browser-like UI snapshots, Vision OCR, Set-of-Mark screenshots, independent AI virtual cursor overlay, and Gemini-powered high-speed desktop_autopilot.",

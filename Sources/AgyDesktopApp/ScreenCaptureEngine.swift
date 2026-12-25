@@ -91,6 +91,7 @@ final class ScreenCaptureEngine {
         region: CGRect? = nil,
         maxDimension: Int = 960,
         quality: Double = 0.65,
+        format: String = "jpeg",
         includePopups: Bool = true,
         grid: Bool = false,
         ocr: String = "auto",
@@ -245,21 +246,38 @@ final class ScreenCaptureEngine {
         lastImageSize = imgSize
         lock.unlock()
 
-        // Encode JPEG
-        guard let jpegData = encodeJPEG(cgImage, quality: clampedQuality) else {
-            throw DesktopError("jpeg_encode_failed", "Failed to encode screenshot as JPEG")
+        // Encode JPEG or PNG
+        let usePNG = (format.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "png")
+        let encodedData: Data
+        let ext: String
+        let mime: String
+        if usePNG {
+            guard let pngData = encodePNG(cgImage) else {
+                throw DesktopError("png_encode_failed", "Failed to encode screenshot as PNG")
+            }
+            encodedData = pngData
+            ext = "png"
+            mime = "image/png"
+        } else {
+            guard let jpegData = encodeJPEG(cgImage, quality: clampedQuality) else {
+                throw DesktopError("jpeg_encode_failed", "Failed to encode screenshot as JPEG")
+            }
+            encodedData = jpegData
+            ext = "jpg"
+            mime = "image/jpeg"
         }
 
         // Save to ~/.agy-desktop/shots/
         try AgyPaths.ensureDirectories()
         let ms = Int64(Date().timeIntervalSince1970 * 1000)
-        let shotURL = AgyPaths.shotsDir.appendingPathComponent("shot-\(ms).jpg")
-        try jpegData.write(to: shotURL, options: .atomic)
+        let shotURL = AgyPaths.shotsDir.appendingPathComponent("shot-\(ms).\(ext)")
+        try encodedData.write(to: shotURL, options: .atomic)
         pruneOldShots()
 
         return ScreenshotResultDTO(
             path: shotURL.path,
-            base64Jpeg: returnImage ? jpegData.base64EncodedString() : nil,
+            base64Jpeg: returnImage ? encodedData.base64EncodedString() : nil,
+            mimeType: mime,
             captureBounds: RectDTO(captureBounds),
             imageSize: SizeDTO(width: cgImage.width, height: cgImage.height),
             windowId: resolvedWindowId,
@@ -552,6 +570,16 @@ final class ScreenCaptureEngine {
             kCGImageDestinationLossyCompressionQuality: quality
         ]
         CGImageDestinationAddImage(dest, image, options as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return data as Data
+    }
+
+    private func encodePNG(_ image: CGImage) -> Data? {
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        CGImageDestinationAddImage(dest, image, nil)
         guard CGImageDestinationFinalize(dest) else { return nil }
         return data as Data
     }

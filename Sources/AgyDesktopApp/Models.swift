@@ -3,7 +3,7 @@ import CoreGraphics
 import AppKit
 
 let AGY_EVENT_MAGIC: Int64 = 0x41475931
-let AGY_APP_VERSION = "0.3.0"
+let AGY_APP_VERSION = "0.3.1"
 
 enum AgyPaths {
     static var runtimeDir: URL {
@@ -196,6 +196,7 @@ struct SnapshotResultDTO: Codable {
 struct ScreenshotResultDTO: Codable {
     let path: String
     let base64Jpeg: String?
+    let mimeType: String?
     let captureBounds: RectDTO
     let imageSize: SizeDTO
     let windowId: UInt32?
@@ -208,6 +209,7 @@ struct ScreenshotResultDTO: Codable {
     enum CodingKeys: String, CodingKey {
         case path
         case base64Jpeg = "base64_jpeg"
+        case mimeType = "mime_type"
         case captureBounds = "capture_bounds"
         case imageSize = "image_size"
         case windowId = "window_id"
