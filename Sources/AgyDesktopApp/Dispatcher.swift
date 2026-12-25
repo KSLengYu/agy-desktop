@@ -34,6 +34,9 @@ final class Dispatcher {
                 aiActive: SafetyMonitor.shared.isAIActive,
                 lastAction: SafetyMonitor.shared.lastAction,
                 activeSnapshotId: AccessibilityEngine.shared.activeSnapshotId,
+                executionMode: AgyConfigStore.shared.executionMode,
+                protectTerminals: AgyConfigStore.shared.protectTerminals,
+                pauseOnMouseMove: SafetyMonitor.shared.pauseOnMouseMove,
                 primaryDisplayBounds: RectDTO(CGDisplayBounds(CGMainDisplayID()))
             )
             return try AnyCodable.fromEncodable(status)
@@ -60,6 +63,20 @@ final class Dispatcher {
                 let enabled = params.bool("enabled") ?? true
                 OverlayManager.shared.setOverlayEnabled(enabled)
                 return AnyCodable(["ok": true, "overlay_enabled": enabled])
+            case "set_mode":
+                let mode = (params.string("execution_mode") ?? params.string("mode") ?? "agy").lowercased()
+                let normalized = (mode == "api") ? "api" : "agy"
+                AgyConfigStore.shared.setExecutionMode(normalized)
+                OverlayManager.shared.setExecutionMode(normalized)
+                return AnyCodable(["ok": true, "execution_mode": normalized])
+            case "set_protect_terminals":
+                let enabled = params.bool("enabled") ?? true
+                AgyConfigStore.shared.setProtectTerminals(enabled)
+                return AnyCodable(["ok": true, "protect_terminals": enabled])
+            case "set_pause_on_mouse":
+                let enabled = params.bool("enabled") ?? true
+                SafetyMonitor.shared.pauseOnMouseMove = enabled
+                return AnyCodable(["ok": true, "pause_on_mouse_move": enabled])
             default:
                 throw DesktopError("invalid_params", "Unknown control action '\(action)'")
             }
@@ -111,7 +128,8 @@ final class Dispatcher {
                 maxElements: params.int("max_elements") ?? 150,
                 maxDepth: params.int("max_depth") ?? 12,
                 includeText: params.bool("include_text") ?? true,
-                ocr: params.string("ocr") ?? "auto"
+                ocr: params.string("ocr") ?? "auto",
+                diff: params.bool("diff") ?? false
             )
             OverlayManager.shared.setWindowGlow(snap.window.bounds.cgRect)
             OverlayManager.shared.endActivity(fadeAfter: 4.0)
@@ -204,7 +222,8 @@ final class Dispatcher {
                     ref: params.string("ref"),
                     clear: params.bool("clear") ?? false,
                     pressEnter: params.bool("press_enter") ?? false,
-                    method: params.string("method") ?? "auto"
+                    method: params.string("method") ?? "auto",
+                    allowProtected: params.bool("allow_protected") ?? false
                 )
                 return AnyCodable(res.mapValues { $0.value })
             }
@@ -214,7 +233,11 @@ final class Dispatcher {
                 throw DesktopError("invalid_params", "'key' is required")
             }
             return try withAIActivity("Key \(key)") {
-                let res = try InputEngine.shared.pressKey(key: key, modifiers: params.strings("modifiers"))
+                let res = try InputEngine.shared.pressKey(
+                    key: key,
+                    modifiers: params.strings("modifiers"),
+                    allowProtected: params.bool("allow_protected") ?? false
+                )
                 return AnyCodable(res.mapValues { $0.value })
             }
 
@@ -283,7 +306,12 @@ final class Dispatcher {
                 throw DesktopError("invalid_params", "'key' is required")
             }
             return try withAIActivity("Key down \(key)") {
-                let res = try InputEngine.shared.keyState(isDown: true, key: key, modifiers: params.strings("modifiers"))
+                let res = try InputEngine.shared.keyState(
+                    isDown: true,
+                    key: key,
+                    modifiers: params.strings("modifiers"),
+                    allowProtected: params.bool("allow_protected") ?? false
+                )
                 return AnyCodable(res.mapValues { $0.value })
             }
 

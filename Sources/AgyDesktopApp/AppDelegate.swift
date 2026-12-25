@@ -10,6 +10,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private var stateMenuItem: NSMenuItem?
     private var pauseToggleItem: NSMenuItem?
+    private var agyModeItem: NSMenuItem?
+    private var apiModeItem: NSMenuItem?
+    private var protectTerminalsItem: NSMenuItem?
+    private var pauseOnMouseItem: NSMenuItem?
     private var overlayToggleItem: NSMenuItem?
     private var axItem: NSMenuItem?
     private var screenItem: NSMenuItem?
@@ -81,10 +85,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(state)
         self.stateMenuItem = state
 
-        let pauseItem = NSMenuItem(title: "Pause AI Control (⌃⌥Esc)", action: #selector(togglePause), keyEquivalent: "")
+        let pauseItem = NSMenuItem(title: "Pause AI Control (Esc / ⌃⌥Esc)", action: #selector(togglePause), keyEquivalent: "")
         pauseItem.target = self
         menu.addItem(pauseItem)
         self.pauseToggleItem = pauseItem
+
+        menu.addItem(NSMenuItem.separator())
+
+        let agyItem = NSMenuItem(title: "Mode: AGY 自身模型 (MCP)", action: #selector(selectAGYMode), keyEquivalent: "")
+        agyItem.target = self
+        menu.addItem(agyItem)
+        self.agyModeItem = agyItem
+
+        let apiItem = NSMenuItem(title: "Mode: Gemini API (Autopilot)", action: #selector(selectAPIMode), keyEquivalent: "")
+        apiItem.target = self
+        menu.addItem(apiItem)
+        self.apiModeItem = apiItem
+
+        menu.addItem(NSMenuItem.separator())
+
+        let protItem = NSMenuItem(title: "Protect Terminals & IDEs from Typing", action: #selector(toggleProtectTerminals), keyEquivalent: "")
+        protItem.target = self
+        menu.addItem(protItem)
+        self.protectTerminalsItem = protItem
+
+        let mousePauseItem = NSMenuItem(title: "Pause on Mouse Move", action: #selector(togglePauseOnMouse), keyEquivalent: "")
+        mousePauseItem.target = self
+        menu.addItem(mousePauseItem)
+        self.pauseOnMouseItem = mousePauseItem
 
         menu.addItem(NSMenuItem.separator())
 
@@ -145,6 +173,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         axItem?.title = axOK ? "✓ Accessibility Granted" : "Grant Accessibility..."
         screenItem?.title = scrOK ? "✓ Screen Recording Granted" : "Grant Screen Recording..."
         overlayToggleItem?.state = OverlayManager.shared.isOverlayEnabled ? .on : .off
+        let mode = AgyConfigStore.shared.executionMode
+        agyModeItem?.state = (mode == "agy") ? .on : .off
+        apiModeItem?.state = (mode == "api") ? .on : .off
+        protectTerminalsItem?.state = AgyConfigStore.shared.protectTerminals ? .on : .off
+        pauseOnMouseItem?.state = SafetyMonitor.shared.pauseOnMouseMove ? .on : .off
 
         if let btn = statusItem?.button {
             let symbolName = paused ? "pause.circle" : (active ? "cursorarrow.click.2" : "cursorarrow.rays")
@@ -161,6 +194,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             SafetyMonitor.shared.pause(reason: "Paused from menu bar")
         }
+    }
+
+    @objc private func selectAGYMode() {
+        AgyConfigStore.shared.setExecutionMode("agy")
+        OverlayManager.shared.setExecutionMode("agy")
+        updateStatusIconAndMenu()
+    }
+
+    @objc private func selectAPIMode() {
+        AgyConfigStore.shared.setExecutionMode("api")
+        OverlayManager.shared.setExecutionMode("api")
+        updateStatusIconAndMenu()
+    }
+
+    @objc private func toggleProtectTerminals() {
+        let next = !AgyConfigStore.shared.protectTerminals
+        AgyConfigStore.shared.setProtectTerminals(next)
+        updateStatusIconAndMenu()
+    }
+
+    @objc private func togglePauseOnMouse() {
+        let next = !SafetyMonitor.shared.pauseOnMouseMove
+        SafetyMonitor.shared.pauseOnMouseMove = next
+        updateStatusIconAndMenu()
     }
 
     @objc private func toggleOverlay() {

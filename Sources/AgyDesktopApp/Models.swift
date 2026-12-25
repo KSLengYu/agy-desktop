@@ -3,7 +3,7 @@ import CoreGraphics
 import AppKit
 
 let AGY_EVENT_MAGIC: Int64 = 0x41475931
-let AGY_APP_VERSION = "0.3.1"
+let AGY_APP_VERSION = "0.4.0"
 
 enum AgyPaths {
     static var runtimeDir: URL {
@@ -18,6 +18,10 @@ enum AgyPaths {
         runtimeDir.appendingPathComponent("shots", isDirectory: true)
     }
 
+    static var configPath: String {
+        runtimeDir.appendingPathComponent("autopilot.json").path
+    }
+
     static func ensureDirectories() throws {
         let fm = FileManager.default
         if !fm.fileExists(atPath: runtimeDir.path) {
@@ -28,6 +32,80 @@ enum AgyPaths {
         if !fm.fileExists(atPath: shotsDir.path) {
             try fm.createDirectory(at: shotsDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         }
+    }
+}
+
+// MARK: - Persistent Config Store (preserves api_key & unknown keys, 0600)
+
+final class AgyConfigStore {
+    static let shared = AgyConfigStore()
+    private let lock = NSLock()
+    private init() {}
+
+    private func loadRawDict() -> [String: Any] {
+        let url = URL(fileURLWithPath: AgyPaths.configPath)
+        guard let data = try? Data(contentsOf: url),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return [:]
+        }
+        return obj
+    }
+
+    private func saveSetting(key: String, value: Any) {
+        lock.lock()
+        defer { lock.unlock() }
+        do {
+            try AgyPaths.ensureDirectories()
+            var dict = loadRawDict()
+            dict[key] = value
+            let data = try JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys])
+            let url = URL(fileURLWithPath: AgyPaths.configPath)
+            try data.write(to: url, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        } catch {
+            NSLog("AgyConfigStore save error: %@", error.localizedDescription)
+        }
+    }
+
+    var executionMode: String {
+        lock.lock()
+        defer { lock.unlock() }
+        let dict = loadRawDict()
+        if let m = (dict["execution_mode"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           m == "agy" || m == "api" {
+            return m
+        }
+        let hasKey = !((dict["api_key"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        return hasKey ? "api" : "agy"
+    }
+
+    func setExecutionMode(_ mode: String) {
+        let normalized = (mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "api") ? "api" : "agy"
+        saveSetting(key: "execution_mode", value: normalized)
+    }
+
+    var protectTerminals: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let dict = loadRawDict()
+        if let b = dict["protect_terminals"] as? Bool { return b }
+        return true
+    }
+
+    func setProtectTerminals(_ enabled: Bool) {
+        saveSetting(key: "protect_terminals", value: enabled)
+    }
+
+    var pauseOnMouseMove: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let dict = loadRawDict()
+        if let b = dict["pause_on_mouse_move"] as? Bool { return b }
+        return true
+    }
+
+    func setPauseOnMouseMove(_ enabled: Bool) {
+        saveSetting(key: "pause_on_mouse_move", value: enabled)
     }
 }
 
@@ -233,6 +311,9 @@ struct DaemonStatusDTO: Codable {
     let aiActive: Bool
     let lastAction: String?
     let activeSnapshotId: String?
+    let executionMode: String
+    let protectTerminals: Bool
+    let pauseOnMouseMove: Bool
     let primaryDisplayBounds: RectDTO
 
     enum CodingKeys: String, CodingKey {
@@ -247,6 +328,9 @@ struct DaemonStatusDTO: Codable {
         case aiActive = "ai_active"
         case lastAction = "last_action"
         case activeSnapshotId = "active_snapshot_id"
+        case executionMode = "execution_mode"
+        case protectTerminals = "protect_terminals"
+        case pauseOnMouseMove = "pause_on_mouse_move"
         case primaryDisplayBounds = "primary_display_bounds"
     }
 }

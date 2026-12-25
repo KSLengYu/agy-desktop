@@ -158,12 +158,20 @@ export function loadAutopilotConfig() {
     : DEFAULT_API_BASE;
   const apiBase = rawBase.replace(/\/+$/, "").replace(/\/v1(beta)?$/, "");
 
+  const executionModeRaw = typeof fileCfg.execution_mode === "string"
+    ? fileCfg.execution_mode.trim().toLowerCase()
+    : "";
+  const executionMode = (executionModeRaw === "agy" || executionModeRaw === "api")
+    ? executionModeRaw
+    : (apiKey ? "api" : "agy");
+
   return {
     apiKey,
     source,
     model,
     thinkingLevel,
     apiBase,
+    executionMode,
     configPath: CONFIG_PATH
   };
 }
@@ -173,6 +181,7 @@ export function getAutopilotStatus() {
   return {
     configured: Boolean(cfg.apiKey),
     source: cfg.source,
+    execution_mode: cfg.executionMode,
     default_model: cfg.model,
     default_thinking_level: cfg.thinkingLevel,
     config_path: cfg.configPath
@@ -631,7 +640,7 @@ export async function runAutopilot(params = {}, callDaemon) {
       state.lastScreenshotPath = preShot.path;
 
       const intent = callArgs.intent || approved.name;
-      await callDaemon("hud_status", { text: `Autopilot [resume] · ${String(intent).slice(0, 32)}` }, 5000);
+      await callDaemon("hud_status", { text: `API · [resume] ${String(intent).slice(0, 32)}` }, 5000);
       const execOut = await executeDesktopCall(callDaemon, approved.name, callArgs, state);
       if (execOut.paused) {
         return {
@@ -765,7 +774,7 @@ export async function runAutopilot(params = {}, callDaemon) {
         }
 
         stepsExecuted += 1;
-        await callDaemon("hud_status", { text: `Autopilot [${stepsExecuted}/${maxSteps}] · ${String(intent).slice(0, 32)}` }, 5000);
+        await callDaemon("hud_status", { text: `API · [${stepsExecuted}/${maxSteps}] ${String(intent).slice(0, 32)}` }, 5000);
 
         const execOut = await executeDesktopCall(callDaemon, call.name, args, state);
         if (execOut.paused) {

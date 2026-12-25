@@ -20,6 +20,14 @@ bash scripts/install.sh
 - 辅助功能（`Accessibility`）：读取控件树、发送点击与按键、监听 `⌃⌥Esc` 急停热键。
 - 屏幕录制（`Screen Recording`）：通过 `ScreenCaptureKit` 抓取窗口和区域截图。
 
+## v0.4.0 改动
+
+- **双模式切换**：菜单栏和 `desktop_status(action: "set_mode", execution_mode: "agy" | "api")` 支持在 `AGY 自身模型 (MCP)` 和 `Gemini API (Autopilot)` 间切换，状态持久化至 `~/.agy-desktop/autopilot.json`（保留 `api_key` 与 `0600` 权限）。
+- **重做顶部悬浮 HUD**：强制 `.darkAqua` 深曜石高对比度胶囊底色（`alpha: 0.94`）+ `1.5pt` 蓝/紫/琥珀状态描边 + 模式小徽章（`AGY` / `API` / `暂停`）+ `NSAttributedString` 纯白按钮文字 + 动态宽度防截断；自动避开菜单栏/刘海，并跟随当前正在操作的显示器。
+- **终端 / IDE 防自注入保护**：默认阻止向 `Terminal`、`iTerm2`、`Antigravity`、`VS Code`、`Cursor`、`Warp`、`Ghostty` 注入键盘输入（返回 `protected_app_blocked`），可通过菜单栏开关或 `allow_protected: true` 显式放行。
+- **增量快照与过期 `ref` 校验**：`desktop_snapshot` 新增 `diff: true`（只输出 `+`/`~`/`-` 变更与 `Unchanged` 计数）；点击/操作 `e*` 前校验控件仍在且角色/标题未变，失配返回 `stale_ref`。
+- **急停与物理按键修复**：AI 活跃期间单按 `Esc`、任意时刻双击 `Esc` 或 `⌃⌥Esc` 立刻暂停；HUD 区域点击免误触；菜单栏新增「动鼠标自动暂停」开关；短纯 ASCII（如 `128*64`）改为 US-ANSI 物理 keyCode 逐键发送，避免计算器吞字。
+
 ## v0.3.1 改动
 
 - 截图接口支持可选 `format: "png"`（常规 `desktop_screenshot` 仍默认 JPEG）；`desktop_autopilot` 改用 `image/png` 满足 Gemini Computer Use 模型 `function_result` 校验。

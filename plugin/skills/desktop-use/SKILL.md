@@ -7,14 +7,18 @@ description: Operate native macOS desktop applications through AgyDesktop (`desk
 
 Use `AgyDesktop` to inspect and control native macOS apps the same way the built-in `browser` agent operates web pages: structure first (`desktop_snapshot`), annotated visual confirmation when needed (`desktop_screenshot(annotate: true)`), act via short refs (`e1..eN`), then verify.
 
-## Fast Path: `desktop_autopilot` (Gemini Direct Loop)
+## Execution Modes (`AGY` vs `API`)
 
-- When `desktop_status().autopilot.configured === true` and the task needs multiple interactive GUI steps, prefer a single **`desktop_autopilot`** call (`goal`, optional `app`, `thinking_level: "low"`). It calls the Gemini Interactions API (`environment: "desktop"`, default `gemini-helium`) directly over `AgyDesktop`'s Unix socket in one MCP turn while showing live intent in the floating HUD.
+- Check `desktop_status().execution_mode` (toggleable from the `AgyDesktop` menu bar or `desktop_status(action: "set_mode", execution_mode: "agy" | "api")`):
+  - **`"api"` mode**: When `autopilot.configured === true` and the task needs multiple interactive GUI steps, prefer a single **`desktop_autopilot`** call (`goal`, optional `app`, `thinking_level: "low"`). It calls the Gemini Interactions API (`environment: "desktop"`, default `gemini-helium`) directly over `AgyDesktop`'s Unix socket in one MCP turn while showing live intent in the high-contrast floating HUD (`API` badge).
+  - **`"agy"` mode**: Run directly with Antigravity's own model using the standard loop below (does not call Gemini API).
 - If `desktop_autopilot` returns:
   - `needs_confirmation`: stop and show `explanation` + `pending_call` to the user; only resume (`resume_interaction_id`, `approve_call_id`, `pending_call`) after explicit approval.
   - `needs_user`: stop and relay `reason` to the user.
   - `paused`: stop immediately and report `pause_reason`; never auto-resume.
-- When `autopilot.configured` is `false` (or for single-step deterministic checks), use the standard loop below.
+- Pass `diff: true` on follow-up `desktop_snapshot` calls to get compact incremental updates (`+ Added / ~ Changed / - Removed`). If an action returns `stale_ref`, re-run `desktop_snapshot`.
+- Typing into Terminal/IDE apps returns `protected_app_blocked` by default to prevent self-injection; only pass `allow_protected: true` with explicit user consent.
+- Emergency stop: single `Esc` while active, double-tap `Esc` anytime, `⌃⌥Esc`, moving the mouse (when enabled), or clicking the HUD Pause button.
 
 ## Standard Loop
 

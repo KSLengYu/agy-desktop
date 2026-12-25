@@ -14,6 +14,36 @@ final class InputEngine {
 
     // MARK: - Helpers
 
+    private let protectedBundleIds: Set<String> = [
+        "com.apple.Terminal",
+        "com.googlecode.iterm2",
+        "dev.warp.Warp-Stable",
+        "net.kovidgoyal.kitty",
+        "com.mitchellh.ghostty",
+        "com.google.antigravity",
+        "com.microsoft.VSCode",
+        "com.todesktop.230313mzl4w4u92"
+    ]
+
+    private let protectedAppNames: [String] = [
+        "terminal", "终端", "iterm2", "antigravity", "visual studio code", "cursor", "warp", "ghostty"
+    ]
+
+    private func ensureNotProtectedApp(allowProtected: Bool) throws {
+        guard AgyConfigStore.shared.protectTerminals && !allowProtected else { return }
+        guard let front = NSWorkspace.shared.frontmostApplication else { return }
+        let bid = front.bundleIdentifier ?? ""
+        let name = front.localizedName ?? ""
+        let nameLower = name.lowercased()
+        let isProtected = protectedBundleIds.contains(bid) || protectedAppNames.contains(where: { nameLower == $0 || nameLower.contains($0) })
+        if isProtected {
+            throw DesktopError(
+                "protected_app_blocked",
+                "Keyboard input into protected Terminal/IDE '\(name.isEmpty ? bid : name)' is blocked to prevent self-injection. Pass allow_protected=true or disable 'Protect Terminals & IDEs from Typing' in AgyDesktop menu bar."
+            )
+        }
+    }
+
     private func ensureNotPaused() throws {
         if SafetyMonitor.shared.isPaused {
             let reason = SafetyMonitor.shared.pauseReason ?? "Paused"
@@ -372,7 +402,8 @@ final class InputEngine {
         ref: String? = nil,
         clear: Bool = false,
         pressEnter: Bool = false,
-        method: String = "auto"
+        method: String = "auto",
+        allowProtected: Bool = false
     ) throws -> [String: AnyCodable] {
         try ensureNotPaused()
         try AccessibilityEngine.shared.requireTrusted()
@@ -399,6 +430,8 @@ final class InputEngine {
             }
         }
 
+        try ensureNotProtectedApp(allowProtected: allowProtected)
+
         if clear {
             sendKey(keyCode: 0, flags: .maskCommand) // Cmd+A
             try interruptibleSleep(0.05)
@@ -418,8 +451,8 @@ final class InputEngine {
                 try pasteWithClipboardPreserved(text)
                 actualMethod = "paste_preserve_clipboard"
             } else {
-                try typeUnicodeEvents(text)
-                actualMethod = "unicode_key_events"
+                try typePhysicalASCIIOrUnicode(text)
+                actualMethod = "physical_key_events"
             }
         } else {
             actualMethod = "none"
@@ -519,11 +552,50 @@ final class InputEngine {
         }
     }
 
-    func pressKey(key: String, modifiers: [String]? = nil) throws -> [String: AnyCodable] {
+    private func typePhysicalASCIIOrUnicode(_ text: String) throws {
+        for ch in text {
+            try ensureNotPaused()
+            if let mapped = asciiCharToKeyCode(ch) {
+                let flags: CGEventFlags = mapped.shift ? .maskShift : []
+                sendKey(keyCode: mapped.keyCode, flags: flags)
+                Thread.sleep(forTimeInterval: 0.012)
+            } else {
+                let utf16 = Array(String(ch).utf16)
+                var slice = utf16
+                if let down = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: true) {
+                    down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
+                    tag(down)
+                    down.post(tap: .cghidEventTap)
+                }
+                if let up = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: false) {
+                    up.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
+                    tag(up)
+                    up.post(tap: .cghidEventTap)
+                }
+                Thread.sleep(forTimeInterval: 0.012)
+            }
+        }
+    }
+
+    private func asciiCharToKeyCode(_ ch: Character) -> (keyCode: CGKeyCode, shift: Bool)? {
+        if let base = asciiBaseKeyMap[ch] {
+            return (base, false)
+        }
+        if let shifted = asciiShiftedKeyMap[ch] {
+            return (shifted, true)
+        }
+        return nil
+    }
+
+    func pressKey(key: String, modifiers: [String]? = nil, allowProtected: Bool = false) throws -> [String: AnyCodable] {
         try ensureNotPaused()
         try AccessibilityEngine.shared.requireTrusted()
 
         let normalized = key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let harmless = (normalized == "escape" || normalized == "esc" || normalized == "tab" || normalized == "up" || normalized == "down" || normalized == "left" || normalized == "right") && (modifiers?.isEmpty ?? true)
+        if !harmless {
+            try ensureNotProtectedApp(allowProtected: allowProtected)
+        }
         guard let keyCode = keyCodeMap[normalized] else {
             throw DesktopError("unknown_key", "Unknown key name '\(key)'")
         }
@@ -741,9 +813,16 @@ final class InputEngine {
         ]
     }
 
-    func keyState(isDown: Bool, key: String, modifiers: [String]? = nil) throws -> [String: AnyCodable] {
+    func keyState(isDown: Bool, key: String, modifiers: [String]? = nil, allowProtected: Bool = false) throws -> [String: AnyCodable] {
         try ensureNotPaused()
         try AccessibilityEngine.shared.requireTrusted()
+        if isDown {
+            let norm = key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let harmless = (norm == "escape" || norm == "esc" || norm == "tab" || norm == "up" || norm == "down" || norm == "left" || norm == "right") && (modifiers?.isEmpty ?? true)
+            if !harmless {
+                try ensureNotProtectedApp(allowProtected: allowProtected)
+            }
+        }
 
         let normalized = key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard let keyCode = keyCodeMap[normalized] else {
@@ -858,13 +937,14 @@ final class InputEngine {
                     ref: step.string("ref"),
                     clear: step.bool("clear") ?? false,
                     pressEnter: step.bool("press_enter") ?? false,
-                    method: step.string("method") ?? "auto"
+                    method: step.string("method") ?? "auto",
+                    allowProtected: step.bool("allow_protected") ?? false
                 )
             case "key", "press_key":
                 guard let key = step.string("key") else {
                     throw DesktopError("invalid_params", "batch step \(idx) 'key' requires 'key'")
                 }
-                out = try pressKey(key: key, modifiers: step.strings("modifiers"))
+                out = try pressKey(key: key, modifiers: step.strings("modifiers"), allowProtected: step.bool("allow_protected") ?? false)
             case "scroll":
                 out = try scroll(
                     dx: step.double("dx") ?? 0,
@@ -934,7 +1014,27 @@ final class InputEngine {
         ]
     }
 
-    // MARK: - US-ANSI KeyCode Table
+    // MARK: - US-ANSI KeyCode Tables
+
+    private let asciiBaseKeyMap: [Character: CGKeyCode] = [
+        "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
+        "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17,
+        "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "9": 25,
+        "7": 26, "-": 27, "8": 28, "0": 29, "]": 30, "o": 31, "u": 32, "[": 33,
+        "i": 34, "p": 35, "l": 37, "j": 38, "'": 39,
+        "k": 40, ";": 41, "\\": 42, ",": 43, "/": 44, "n": 45, "m": 46, ".": 47,
+        " ": 49, "`": 50
+    ]
+
+    private let asciiShiftedKeyMap: [Character: CGKeyCode] = [
+        "A": 0, "S": 1, "D": 2, "F": 3, "H": 4, "G": 5, "Z": 6, "X": 7, "C": 8, "V": 9,
+        "B": 11, "Q": 12, "W": 13, "E": 14, "R": 15, "Y": 16, "T": 17,
+        "!": 18, "@": 19, "#": 20, "$": 21, "^": 22, "%": 23, "+": 24, "(": 25,
+        "&": 26, "_": 27, "*": 28, ")": 29, "}": 30, "O": 31, "U": 32, "{": 33,
+        "I": 34, "P": 35, "L": 37, "J": 38, "\"": 39,
+        "K": 40, ":": 41, "|": 42, "<": 43, "?": 44, "N": 45, "M": 46, ">": 47,
+        "~": 50
+    ]
 
     private let keyCodeMap: [String: CGKeyCode] = [
         "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,

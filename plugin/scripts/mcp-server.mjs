@@ -7,7 +7,7 @@ import { runAutopilot, getAutopilotStatus } from "./autopilot.mjs";
 
 const SERVER_INFO = {
   name: "agy-desktop",
-  version: "0.3.1"
+  version: "0.4.0"
 };
 
 const SUPPORTED_PROTOCOL_VERSIONS = new Set([
@@ -36,10 +36,22 @@ const TOOLS = [
             "pause",
             "resume",
             "demo_cursor",
+            "set_mode",
+            "set_protect_terminals",
+            "set_pause_on_mouse",
             "open_accessibility_settings",
             "open_screen_recording_settings"
           ],
           description: "Action to execute (default 'status')."
+        },
+        execution_mode: {
+          type: "string",
+          enum: ["agy", "api"],
+          description: "Target execution mode when action='set_mode': 'agy' (Antigravity's own model via MCP) or 'api' (Gemini API desktop_autopilot)."
+        },
+        enabled: {
+          type: "boolean",
+          description: "Toggle value when action='set_protect_terminals' or 'set_pause_on_mouse'."
         },
         reason: {
           type: "string",
@@ -107,6 +119,7 @@ const TOOLS = [
         max_elements: { type: "integer", description: "Max returned elements (1-400, default 150)." },
         max_depth: { type: "integer", description: "Max BFS traversal depth (1-25, default 12)." },
         include_text: { type: "boolean", description: "Include meaningful AXStaticText nodes (default true)." },
+        diff: { type: "boolean", description: "Return compact incremental diff (+ Added / ~ Changed / - Removed) relative to previous snapshot of the same window (default false)." },
         ocr: {
           type: "string",
           enum: ["auto", "always", "off"],
@@ -225,6 +238,10 @@ const TOOLS = [
           type: "array",
           items: { type: "string" },
           description: "Modifiers for action='key': cmd, shift, opt, ctrl, fn."
+        },
+        allow_protected: {
+          type: "boolean",
+          description: "Explicitly allow typing into protected Terminal/IDE apps (default false)."
         }
       },
       additionalProperties: false
@@ -506,7 +523,12 @@ async function executeTool(name, args = {}) {
           };
         }
       } else {
-        resp = await callDaemon("control", { action, reason: args.reason }, 15000);
+        resp = await callDaemon("control", {
+          action,
+          reason: args.reason,
+          execution_mode: args.execution_mode,
+          enabled: args.enabled
+        }, 15000);
       }
       break;
     }
@@ -555,6 +577,7 @@ async function executeTool(name, args = {}) {
         max_elements: args.max_elements,
         max_depth: args.max_depth,
         include_text: args.include_text,
+        diff: args.diff,
         ocr: args.ocr
       }, 20000);
       if (resp.ok && resp.result && typeof resp.result.text === "string") {
@@ -646,12 +669,14 @@ async function executeTool(name, args = {}) {
           ref: args.ref,
           clear: args.clear,
           press_enter: args.press_enter,
-          method: args.method
+          method: args.method,
+          allow_protected: args.allow_protected
         }, 15000);
       } else if (action === "key") {
         resp = await callDaemon("press_key", {
           key: args.key,
-          modifiers: args.modifiers
+          modifiers: args.modifiers,
+          allow_protected: args.allow_protected
         }, 15000);
       } else if (action === "clipboard_get") {
         resp = await callDaemon("clipboard_get", {}, 10000);

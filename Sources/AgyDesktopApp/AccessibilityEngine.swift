@@ -28,6 +28,8 @@ final class AccessibilityEngine {
     private var snapshotCounter = 0
     private var currentSnapshotId: String?
     private var refMap: [String: AXElementRecord] = [:]
+    private var lastSnapshotWindowId: UInt32?
+    private var lastSnapshotLinesByKey: [String: String] = [:]
 
     private let getWindowFn: AXUIElementGetWindowFn? = {
         let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
@@ -113,6 +115,7 @@ final class AccessibilityEngine {
         maxDepth: Int = 12,
         includeText: Bool = true,
         ocr: String = "auto",
+        diff: Bool = false,
         preCapturedImage: CGImage? = nil,
         preCapturedBounds: CGRect? = nil
     ) throws -> SnapshotResultDTO {
@@ -336,14 +339,50 @@ final class AccessibilityEngine {
             }
         }
 
-        let text = formatSnapshotText(
-            snapshotId: snapId,
-            window: targetWindow,
-            elements: dtos,
-            truncated: truncated,
-            ocrUsed: ocrUsed,
-            ocrCount: ocrDTOs.count
-        )
+        // Compute element signatures for optional incremental diff view
+        var newLinesByKey: [String: String] = [:]
+        var lineByRef: [String: String] = [:]
+        var sigCount: [String: Int] = [:]
+        for el in dtos {
+            let shortRole = el.role.hasPrefix("AX") ? String(el.role.dropFirst(2)) : el.role
+            let display = el.title ?? el.label ?? el.placeholder ?? ""
+            let rx = Int((el.bounds.x / 4.0).rounded())
+            let ry = Int((el.bounds.y / 4.0).rounded())
+            let baseKey = "\(shortRole)|\(display.prefix(40))|\(rx),\(ry)"
+            let n = (sigCount[baseKey] ?? 0) + 1
+            sigCount[baseKey] = n
+            let key = n == 1 ? baseKey : "\(baseKey)#\(n)"
+            let formatted = formatElementLine(el)
+            newLinesByKey[key] = formatted
+            lineByRef[el.ref] = formatted
+        }
+
+        lock.lock()
+        let prevWid = lastSnapshotWindowId
+        let prevMap = lastSnapshotLinesByKey
+        lastSnapshotWindowId = targetWindow.windowId
+        lastSnapshotLinesByKey = newLinesByKey
+        lock.unlock()
+
+        let text: String
+        if diff, prevWid == targetWindow.windowId, !prevMap.isEmpty {
+            text = formatDiffSnapshotText(
+                snapshotId: snapId,
+                window: targetWindow,
+                prevMap: prevMap,
+                newMap: newLinesByKey,
+                truncated: truncated
+            )
+        } else {
+            text = formatSnapshotText(
+                snapshotId: snapId,
+                window: targetWindow,
+                elements: dtos,
+                truncated: truncated,
+                ocrUsed: ocrUsed,
+                ocrCount: ocrDTOs.count
+            )
+        }
         return SnapshotResultDTO(
             snapshotId: snapId,
             window: targetWindow,
@@ -355,7 +394,7 @@ final class AccessibilityEngine {
         )
     }
 
-    func resolveRef(_ ref: String) throws -> AXElementRecord {
+    func resolveRef(_ ref: String, verifyLive: Bool = true) throws -> AXElementRecord {
         let key = ref.trimmingCharacters(in: .whitespacesAndNewlines)
         lock.lock()
         let stored = refMap[key]
@@ -363,6 +402,32 @@ final class AccessibilityEngine {
 
         guard let rec = stored else {
             throw DesktopError("ref_not_found", "Element ref '\(key)' not found in current snapshot. Call desktop_snapshot first.")
+        }
+
+        if verifyLive {
+            var liveRoleVal: CFTypeRef?
+            let roleErr = AXUIElementCopyAttributeValue(rec.axElement, kAXRoleAttribute as CFString, &liveRoleVal)
+            if roleErr != .success {
+                throw DesktopError("stale_ref", "Element ref '\(key)' no longer exists. Call desktop_snapshot again.")
+            }
+            let liveRole = (liveRoleVal as? String) ?? rec.role
+            if liveRole != rec.role {
+                throw DesktopError("stale_ref", "Element ref '\(key)' changed role (was \(rec.role) '\(rec.label)', now \(liveRole)). Call desktop_snapshot again.")
+            }
+            if !rec.label.isEmpty {
+                let liveAttrs = axMultipleAttributes(rec.axElement, [
+                    kAXTitleAttribute as String,
+                    kAXDescriptionAttribute as String,
+                    kAXPlaceholderValueAttribute as String
+                ])
+                let liveTitle = cleanString(liveAttrs[kAXTitleAttribute as String] as? String)
+                let liveDesc = cleanString(liveAttrs[kAXDescriptionAttribute as String] as? String)
+                let livePlaceholder = cleanString(liveAttrs[kAXPlaceholderValueAttribute as String] as? String)
+                let liveLabel = liveTitle ?? liveDesc ?? livePlaceholder ?? ""
+                if !liveLabel.isEmpty && liveLabel != rec.label {
+                    throw DesktopError("stale_ref", "Element ref '\(key)' changed label (was \(rec.role) '\(rec.label)', now '\(liveLabel)'). Call desktop_snapshot again.")
+                }
+            }
         }
 
         // Refresh live frame if still valid
@@ -523,6 +588,79 @@ final class AccessibilityEngine {
     }
 
     // MARK: - Formatting
+
+    private func formatElementLine(_ el: UIElementDTO) -> String {
+        if el.role == "OCRText" {
+            let display = el.title ?? ""
+            return "[\(el.ref)] OCR \"\(display.prefix(100))\" @\(Int(el.bounds.x)),\(Int(el.bounds.y)) \(Int(el.bounds.width))x\(Int(el.bounds.height))"
+        }
+        let shortRole = el.role.hasPrefix("AX") ? String(el.role.dropFirst(2)) : el.role
+        var parts: [String] = ["[\(el.ref)]", shortRole]
+        let display = el.title ?? el.label ?? el.placeholder
+        if let d = display, !d.isEmpty {
+            parts.append("\"\(d.prefix(80))\"")
+        }
+        if let v = el.value, !v.isEmpty, v != display {
+            parts.append("val=\"\(v.prefix(60))\"")
+        }
+        var flags: [String] = []
+        if !el.enabled { flags.append("disabled") }
+        if el.focused { flags.append("focused") }
+        if el.inWebArea { flags.append("web") }
+        if !flags.isEmpty {
+            parts.append("(\(flags.joined(separator: ",")))")
+        }
+        parts.append("@\(Int(el.bounds.x)),\(Int(el.bounds.y)) \(Int(el.bounds.width))x\(Int(el.bounds.height))")
+        return parts.joined(separator: " ")
+    }
+
+    private func formatDiffSnapshotText(
+        snapshotId: String,
+        window: WindowInfoDTO,
+        prevMap: [String: String],
+        newMap: [String: String],
+        truncated: Bool
+    ) -> String {
+        var added: [String] = []
+        var changed: [String] = []
+        var removed: [String] = []
+        var unchanged = 0
+
+        for (k, newLine) in newMap {
+            if let oldLine = prevMap[k] {
+                // Compare content ignoring ref number shifts
+                let stripRef = { (s: String) -> String in
+                    guard let spaceIdx = s.firstIndex(of: " ") else { return s }
+                    return String(s[spaceIdx...])
+                }
+                if stripRef(oldLine) == stripRef(newLine) {
+                    unchanged += 1
+                } else {
+                    changed.append("~ \(newLine)")
+                }
+            } else {
+                added.append("+ \(newLine)")
+            }
+        }
+        for (k, oldLine) in prevMap where newMap[k] == nil {
+            removed.append("- \(oldLine)")
+        }
+
+        var lines: [String] = []
+        lines.append("Snapshot \(snapshotId) (diff) | \(window.app) (wid=\(window.windowId), pid=\(window.pid)) \"\(window.title)\" [\(Int(window.bounds.x)),\(Int(window.bounds.y)) \(Int(window.bounds.width))x\(Int(window.bounds.height))]")
+        if added.isEmpty && changed.isEmpty && removed.isEmpty {
+            lines.append("No UI changes. Unchanged: \(unchanged) elements")
+        } else {
+            lines.append(contentsOf: added)
+            lines.append(contentsOf: changed)
+            lines.append(contentsOf: removed)
+            lines.append("Unchanged: \(unchanged) elements")
+        }
+        if truncated {
+            lines.append("... (truncated; pass query or larger max_elements to refine)")
+        }
+        return lines.joined(separator: "\n")
+    }
 
     func formatSnapshotText(
         snapshotId: String,

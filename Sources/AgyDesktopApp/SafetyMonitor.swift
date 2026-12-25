@@ -15,6 +15,8 @@ final class SafetyMonitor {
     private var _cumulativeMoveDistance: CGFloat = 0
     private var _tapActive = false
     private var _activeCount = 0
+    private var _pauseOnMouseMove = true
+    private var _lastEscTime: CFAbsoluteTime = 0
 
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
@@ -23,7 +25,23 @@ final class SafetyMonitor {
 
     var onPauseChanged: ((Bool, String?) -> Void)?
 
-    private init() {}
+    private init() {
+        _pauseOnMouseMove = AgyConfigStore.shared.pauseOnMouseMove
+    }
+
+    var pauseOnMouseMove: Bool {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _pauseOnMouseMove
+        }
+        set {
+            lock.lock()
+            _pauseOnMouseMove = newValue
+            lock.unlock()
+            AgyConfigStore.shared.setPauseOnMouseMove(newValue)
+        }
+    }
 
     var isPaused: Bool {
         lock.lock()
@@ -238,12 +256,34 @@ final class SafetyMonitor {
             return
         }
 
-        // Global kill hotkey: Control + Option + Escape (keyCode 53)
+        // Emergency stop hotkeys: ⌃⌥Esc always; single Esc while AI active; double-tap Esc anytime
         if type == .keyDown {
             let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
             let flags = event.flags
-            if keyCode == 53 && flags.contains(.maskControl) && flags.contains(.maskAlternate) {
-                pause(reason: "Emergency stop hotkey ⌃⌥Esc")
+            if keyCode == 53 {
+                if flags.contains(.maskControl) && flags.contains(.maskAlternate) {
+                    pause(reason: "Emergency stop ⌃⌥Esc")
+                    return
+                }
+                let hasMods = flags.contains(.maskCommand) || flags.contains(.maskControl) || flags.contains(.maskAlternate) || flags.contains(.maskShift)
+                if !hasMods {
+                    let nowEsc = CFAbsoluteTimeGetCurrent()
+                    lock.lock()
+                    let active = _isAIActive
+                    let paused = _isPaused
+                    let sinceLastEsc = nowEsc - _lastEscTime
+                    _lastEscTime = nowEsc
+                    lock.unlock()
+
+                    if !paused && active {
+                        pause(reason: "Emergency stop Esc")
+                        return
+                    }
+                    if !paused && sinceLastEsc > 0.04 && sinceLastEsc < 0.45 {
+                        pause(reason: "Emergency stop double-Esc")
+                        return
+                    }
+                }
             }
             return
         }
@@ -254,16 +294,22 @@ final class SafetyMonitor {
         let active = _isAIActive
         let paused = _isPaused
         let sinceWarp = now - _lastWarpTime
+        let mouseTakeoverEnabled = _pauseOnMouseMove
         lock.unlock()
 
         guard active && !paused else { return }
+
+        // Exempt clicks/moves on the HUD pill itself so Pause/Resume works cleanly
+        if let hudFrame = OverlayManager.shared.hudPanelFrameQuartz(), hudFrame.insetBy(dx: -4, dy: -4).contains(event.location) {
+            return
+        }
 
         if type == .leftMouseDown || type == .rightMouseDown {
             pause(reason: "User mouse takeover")
             return
         }
 
-        if type == .mouseMoved {
+        if type == .mouseMoved && mouseTakeoverEnabled {
             if sinceWarp < 0.15 {
                 return
             }
