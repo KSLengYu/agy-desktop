@@ -1,0 +1,14 @@
+{
+  "name": "agy-desktop",
+  "displayName": "Agy Desktop",
+  "version": "0.2.1",
+  "author": "KSLengYu",
+  "repository": "https://github.com/KSLengYu/agy-desktop",
+  "description": "Native macOS Computer Use for Antigravity: browser-like UI snapshots, Set-of-Mark window screenshots, independent AI virtual cursor overlay, and hybrid background/foreground desktop control.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "检查 AgyDesktop 权限状态，并演示一下 AI 虚拟光标动画",
+    "列出当前打开的窗口，读取最前面窗口的界面控件树",
+    "打开系统设置，帮我截一张带控件编号标注的窗口图"
+  ]
+}
