@@ -7,6 +7,15 @@ description: Operate native macOS desktop applications through AgyDesktop (`desk
 
 Use `AgyDesktop` to inspect and control native macOS apps the same way the built-in `browser` agent operates web pages: structure first (`desktop_snapshot`), annotated visual confirmation when needed (`desktop_screenshot(annotate: true)`), act via short refs (`e1..eN`), then verify.
 
+## Fast Path: `desktop_autopilot` (Gemini Direct Loop)
+
+- When `desktop_status().autopilot.configured === true` and the task needs multiple interactive GUI steps, prefer a single **`desktop_autopilot`** call (`goal`, optional `app`, `thinking_level: "low"`). It calls the Gemini Interactions API (`environment: "desktop"`, default `gemini-helium`) directly over `AgyDesktop`'s Unix socket in one MCP turn while showing live intent in the floating HUD.
+- If `desktop_autopilot` returns:
+  - `needs_confirmation`: stop and show `explanation` + `pending_call` to the user; only resume (`resume_interaction_id`, `approve_call_id`, `pending_call`) after explicit approval.
+  - `needs_user`: stop and relay `reason` to the user.
+  - `paused`: stop immediately and report `pause_reason`; never auto-resume.
+- When `autopilot.configured` is `false` (or for single-step deterministic checks), use the standard loop below.
+
 ## Standard Loop
 
 1. **Check health & permissions** (once per task or after an error):

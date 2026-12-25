@@ -29,6 +29,9 @@
         },
         "desktop_batch": {
           "eager": true
+        },
+        "desktop_autopilot": {
+          "eager": true
         }
       }
     }

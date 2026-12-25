@@ -3,7 +3,7 @@ import CoreGraphics
 import AppKit
 
 let AGY_EVENT_MAGIC: Int64 = 0x41475931
-let AGY_APP_VERSION = "0.2.1"
+let AGY_APP_VERSION = "0.3.0"
 
 enum AgyPaths {
     static var runtimeDir: URL {

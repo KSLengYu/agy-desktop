@@ -20,6 +20,27 @@ bash scripts/install.sh
 - 辅助功能（`Accessibility`）：读取控件树、发送点击与按键、监听 `⌃⌥Esc` 急停热键。
 - 屏幕录制（`Screen Recording`）：通过 `ScreenCaptureKit` 抓取窗口和区域截图。
 
+## v0.3.0 改动
+
+- 新增 **`desktop_autopilot`**：在一次 MCP 调用内直连 Gemini Interactions API（`/v1/interactions`，默认 `gemini-helium`，`tools: [{ type: "computer_use", environment: "desktop" }]` + `open_app` / `yield_to_user`），通过 `previous_interaction_id` 串联多步，直接在本地驱动 `AgyDesktop` 执行 17 类桌面指令，顶部 HUD 实时显示当前 `intent`。
+- 守护进程新增 `mouse_down`、`mouse_up`、`key_down`、`key_up`、`cursor_get`、`cursor_restore`、`hud_status` RPC；`autopilot` 启动前保存一次人类光标，结束时归位一次。
+- 支持 Gemini `safety_decision: require_confirmation` 暂停回报与确认后续跑（`resume_interaction_id` / `approve_call_id` / `pending_call`）。
+- 密钥读取顺序：`GEMINI_API_KEY` / `GOOGLE_API_KEY` 环境变量 → `~/.agy-desktop/autopilot.json`（不向工具输出或日志返回密钥）。
+
+配置 `~/.agy-desktop/autopilot.json` 示例：
+
+```bash
+mkdir -p ~/.agy-desktop && chmod 700 ~/.agy-desktop
+cat > ~/.agy-desktop/autopilot.json <<'EOF'
+{
+  "api_key": "YOUR_GEMINI_API_KEY",
+  "model": "gemini-helium",
+  "thinking_level": "low"
+}
+EOF
+chmod 600 ~/.agy-desktop/autopilot.json
+```
+
 ## v0.2.1 改动
 
 - 窗口/区域/OCR 截图改用 `SCStreamConfiguration.sourceRect` 直裁（不再先抓整块 2x 屏幕再 CPU 裁剪），`annotate: true` 复用同一张图给 OCR，消除重复截屏；默认参数改为 `max_dimension: 960`、`quality: 0.65`。

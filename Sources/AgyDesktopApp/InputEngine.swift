@@ -684,6 +684,105 @@ final class InputEngine {
         ]
     }
 
+    // MARK: - Low-Level Mouse/Key Down & Up + Cursor Save/Restore
+
+    func mouseButtonState(
+        isDown: Bool,
+        ref: String? = nil,
+        x: Double? = nil,
+        y: Double? = nil,
+        coordSpace: String? = "global",
+        button: String = "left",
+        modifiers: [String]? = nil,
+        windowId: UInt32? = nil
+    ) throws -> [String: AnyCodable] {
+        try ensureNotPaused()
+        try AccessibilityEngine.shared.requireTrusted()
+
+        let resolved = try resolveTarget(ref: ref, x: x, y: y, coordSpace: coordSpace, windowId: windowId)
+        let pt = resolved.point
+        let btnLower = button.lowercased()
+        let flags = parseModifiers(modifiers)
+
+        let evType: CGEventType
+        let cgBtn: CGMouseButton
+        switch btnLower {
+        case "right":
+            evType = isDown ? .rightMouseDown : .rightMouseUp
+            cgBtn = .right
+        case "middle", "center":
+            evType = isDown ? .otherMouseDown : .otherMouseUp
+            cgBtn = .center
+        default:
+            evType = isDown ? .leftMouseDown : .leftMouseUp
+            cgBtn = .left
+        }
+
+        OverlayManager.shared.moveCursor(to: pt, label: isDown ? "AGY · Down" : "AGY · Up", duration: 0.08)
+        if let move = CGEvent(mouseEventSource: eventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: cgBtn) {
+            tag(move)
+            move.post(tap: .cghidEventTap)
+        }
+        if let ev = CGEvent(mouseEventSource: eventSource, mouseType: evType, mouseCursorPosition: pt, mouseButton: cgBtn) {
+            ev.flags = flags
+            ev.setIntegerValueField(.mouseEventClickState, value: 1)
+            tag(ev)
+            ev.post(tap: .cghidEventTap)
+        }
+        if isDown {
+            OverlayManager.shared.showClickRipple(at: pt, style: btnLower == "right" ? "right" : "left")
+        }
+        return [
+            "ok": AnyCodable(true),
+            "state": AnyCodable(isDown ? "down" : "up"),
+            "button": AnyCodable(btnLower),
+            "x": AnyCodable(Double(pt.x)),
+            "y": AnyCodable(Double(pt.y))
+        ]
+    }
+
+    func keyState(isDown: Bool, key: String, modifiers: [String]? = nil) throws -> [String: AnyCodable] {
+        try ensureNotPaused()
+        try AccessibilityEngine.shared.requireTrusted()
+
+        let normalized = key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let keyCode = keyCodeMap[normalized] else {
+            throw DesktopError("unknown_key", "Unknown key name '\(key)'")
+        }
+        let flags = parseModifiers(modifiers)
+        if let ev = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: isDown) {
+            ev.flags = flags
+            tag(ev)
+            ev.post(tap: .cghidEventTap)
+        }
+        return [
+            "ok": AnyCodable(true),
+            "state": AnyCodable(isDown ? "down" : "up"),
+            "key": AnyCodable(key),
+            "modifiers": AnyCodable(modifiers ?? [])
+        ]
+    }
+
+    func getCursorPosition() -> [String: AnyCodable] {
+        let loc = CGEvent(source: nil)?.location ?? .zero
+        return [
+            "ok": AnyCodable(true),
+            "x": AnyCodable(Double(loc.x)),
+            "y": AnyCodable(Double(loc.y))
+        ]
+    }
+
+    func restoreCursorPosition(x: Double, y: Double) -> [String: AnyCodable] {
+        let pt = CGPoint(x: x, y: y)
+        SafetyMonitor.shared.recordWarp()
+        CGWarpMouseCursorPosition(pt)
+        return [
+            "ok": AnyCodable(true),
+            "x": AnyCodable(x),
+            "y": AnyCodable(y)
+        ]
+    }
+
     // MARK: - Clipboard
 
     func clipboardGet() -> [String: AnyCodable] {

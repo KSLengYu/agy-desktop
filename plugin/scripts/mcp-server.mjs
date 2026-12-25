@@ -3,10 +3,11 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import { runAutopilot, getAutopilotStatus } from "./autopilot.mjs";
 
 const SERVER_INFO = {
   name: "agy-desktop",
-  version: "0.2.1"
+  version: "0.3.0"
 };
 
 const SUPPORTED_PROTOCOL_VERSIONS = new Set([
@@ -278,6 +279,40 @@ const TOOLS = [
       required: ["actions"],
       additionalProperties: false
     }
+  },
+  {
+    name: "desktop_autopilot",
+    description:
+      "Run a multi-step macOS desktop GUI task in one high-speed loop using the Gemini Interactions API native desktop computer_use tool (gemini-helium by default) directly over AgyDesktop's Unix socket. Stops immediately on yield_to_user, safety_decision require_confirmation, user takeover, or ⌃⌥Esc. Requires GEMINI_API_KEY env var or ~/.agy-desktop/autopilot.json.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        goal: { type: "string", description: "Clear task goal to accomplish on the macOS desktop." },
+        app: { type: "string", description: "Optional initial macOS app name or bundle ID to open/focus." },
+        window_id: { type: "integer", description: "Optional initial CGWindowID to focus and capture." },
+        scope: {
+          type: "string",
+          enum: ["auto", "window", "display"],
+          description: "Screenshot scope ('auto' uses window when app/window_id set, else primary display)."
+        },
+        model: { type: "string", description: "Gemini model (default 'gemini-helium')." },
+        thinking_level: {
+          type: "string",
+          enum: ["minimal", "low", "medium", "high"],
+          description: "Thinking level for speed vs precision (default 'low')."
+        },
+        max_steps: { type: "integer", description: "Max desktop actions before stopping (1-40, default 15)." },
+        timeout_sec: { type: "integer", description: "Max wall-clock seconds (10-240, default 90)." },
+        resume_interaction_id: { type: "string", description: "Resume a previous needs_confirmation run after explicit user approval." },
+        approve_call_id: { type: "string", description: "Approved call_id from pending_call when resuming." },
+        pending_call: {
+          type: "object",
+          description: "Exact pending_call object returned by a prior needs_confirmation response."
+        }
+      },
+      required: ["goal"],
+      additionalProperties: false
+    }
   }
 ];
 
@@ -461,6 +496,15 @@ async function executeTool(name, args = {}) {
       const action = args.action || "status";
       if (action === "status") {
         resp = await callDaemon("status", {}, 15000);
+        if (resp && resp.ok && resp.result) {
+          resp = {
+            ...resp,
+            result: {
+              ...resp.result,
+              autopilot: getAutopilotStatus()
+            }
+          };
+        }
       } else {
         resp = await callDaemon("control", { action, reason: args.reason }, 15000);
       }
@@ -659,6 +703,12 @@ async function executeTool(name, args = {}) {
     case "desktop_batch": {
       resp = await callDaemon("batch", { actions: args.actions || [] }, 30000);
       break;
+    }
+
+    case "desktop_autopilot": {
+      const outcome = await runAutopilot(args, callDaemon);
+      const isErr = outcome.status === "error" || outcome.status === "permission_required";
+      return formatJsonResult(outcome, isErr);
     }
 
     default:

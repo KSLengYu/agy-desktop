@@ -247,6 +247,71 @@ final class Dispatcher {
                 return AnyCodable(res.mapValues { $0.value })
             }
 
+        case "mouse_down":
+            return try withAIActivity("Mouse down") {
+                let res = try InputEngine.shared.mouseButtonState(
+                    isDown: true,
+                    ref: params.string("ref"),
+                    x: params.double("x"),
+                    y: params.double("y"),
+                    coordSpace: params.string("coord_space") ?? "global",
+                    button: params.string("button") ?? "left",
+                    modifiers: params.strings("modifiers"),
+                    windowId: params.uint32("window_id")
+                )
+                return AnyCodable(res.mapValues { $0.value })
+            }
+
+        case "mouse_up":
+            return try withAIActivity("Mouse up") {
+                let res = try InputEngine.shared.mouseButtonState(
+                    isDown: false,
+                    ref: params.string("ref"),
+                    x: params.double("x"),
+                    y: params.double("y"),
+                    coordSpace: params.string("coord_space") ?? "global",
+                    button: params.string("button") ?? "left",
+                    modifiers: params.strings("modifiers"),
+                    windowId: params.uint32("window_id")
+                )
+                return AnyCodable(res.mapValues { $0.value })
+            }
+
+        case "key_down":
+            guard let key = params.string("key") else {
+                throw DesktopError("invalid_params", "'key' is required")
+            }
+            return try withAIActivity("Key down \(key)") {
+                let res = try InputEngine.shared.keyState(isDown: true, key: key, modifiers: params.strings("modifiers"))
+                return AnyCodable(res.mapValues { $0.value })
+            }
+
+        case "key_up":
+            guard let key = params.string("key") else {
+                throw DesktopError("invalid_params", "'key' is required")
+            }
+            return try withAIActivity("Key up \(key)") {
+                let res = try InputEngine.shared.keyState(isDown: false, key: key, modifiers: params.strings("modifiers"))
+                return AnyCodable(res.mapValues { $0.value })
+            }
+
+        case "cursor_get":
+            let res = InputEngine.shared.getCursorPosition()
+            return AnyCodable(res.mapValues { $0.value })
+
+        case "cursor_restore":
+            guard let x = params.double("x"), let y = params.double("y") else {
+                throw DesktopError("invalid_params", "'x' and 'y' are required")
+            }
+            let res = InputEngine.shared.restoreCursorPosition(x: x, y: y)
+            return AnyCodable(res.mapValues { $0.value })
+
+        case "hud_status":
+            let text = params.string("text") ?? "AGY · Working"
+            OverlayManager.shared.updateStatus(text)
+            SafetyMonitor.shared.setLastAction(text)
+            return AnyCodable(["ok": true, "text": text])
+
         case "clipboard_get":
             let res = InputEngine.shared.clipboardGet()
             return AnyCodable(res.mapValues { $0.value })
