@@ -36,18 +36,48 @@ private final class NonActivatingPanel: NSPanel {
 }
 
 private final class HUDPillView: NSView {
+    static let shadowPad: CGFloat = 14
+
+    var fillColor: NSColor = NSColor(calibratedRed: 0.055, green: 0.082, blue: 0.133, alpha: 0.95) {
+        didSet { needsDisplay = true }
+    }
+    var borderColor: NSColor = NSColor(calibratedRed: 0.220, green: 0.741, blue: 0.973, alpha: 0.95) {
+        didSet { needsDisplay = true }
+    }
+
+    override var isOpaque: Bool { false }
+
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        layer?.cornerRadius = frameRect.height / 2
-        layer?.masksToBounds = true
-        layer?.backgroundColor = NSColor(calibratedRed: 0.055, green: 0.082, blue: 0.133, alpha: 0.94).cgColor
-        layer?.borderWidth = 1.5
-        layer?.borderColor = NSColor(calibratedRed: 0.220, green: 0.741, blue: 0.973, alpha: 0.90).cgColor
+        layer?.backgroundColor = NSColor.clear.cgColor
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        ctx.clear(bounds)
+        let pillRect = bounds.insetBy(dx: Self.shadowPad, dy: Self.shadowPad)
+        let strokeRect = pillRect.insetBy(dx: 0.75, dy: 0.75)
+        guard strokeRect.width > 0, strokeRect.height > 0 else { return }
+        let path = NSBezierPath(roundedRect: strokeRect, xRadius: strokeRect.height / 2.0, yRadius: strokeRect.height / 2.0)
+
+        ctx.saveGState()
+        ctx.setShadow(
+            offset: CGSize(width: 0, height: -3),
+            blur: 9,
+            color: NSColor.black.withAlphaComponent(0.32).cgColor
+        )
+        fillColor.setFill()
+        path.fill()
+        ctx.restoreGState()
+
+        borderColor.setStroke()
+        path.lineWidth = 1.5
+        path.stroke()
     }
 }
 
@@ -284,6 +314,7 @@ final class OverlayManager {
     private var hudPanel: NonActivatingPanel?
     private var hudPillView: HUDPillView?
     private var hudDot: NSView?
+    private var hudBadgeBg: NSView?
     private var hudBadge: NSTextField?
     private var hudLabel: NSTextField?
     private var hudButton: NSButton?
@@ -417,10 +448,13 @@ final class OverlayManager {
         hudPanel?.orderOut(nil)
         hudPanel?.close()
 
+        let pad = HUDPillView.shadowPad
         let width: CGFloat = 420
         let height: CGFloat = 44
+        let panelWidth = width + pad * 2
+        let panelHeight = height + pad * 2
         let panel = NonActivatingPanel(
-            contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+            contentRect: NSRect(x: 0, y: 0, width: panelWidth, height: panelHeight),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -428,36 +462,44 @@ final class OverlayManager {
         panel.appearance = NSAppearance(named: .darkAqua)
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        panel.hasShadow = true
+        panel.hasShadow = false
         panel.ignoresMouseEvents = false
         panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 3)
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         panel.alphaValue = 0
 
-        let pill = HUDPillView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        let pill = HUDPillView(frame: NSRect(x: 0, y: 0, width: panelWidth, height: panelHeight))
 
-        let dot = NSView(frame: NSRect(x: 14, y: (height - 10) / 2, width: 10, height: 10))
+        let dot = NSView(frame: NSRect(x: pad + 14, y: pad + (height - 10) / 2, width: 10, height: 10))
         dot.wantsLayer = true
         dot.layer?.cornerRadius = 5
         dot.layer?.backgroundColor = NSColor(calibratedRed: 0.220, green: 0.741, blue: 0.973, alpha: 1).cgColor
         pill.addSubview(dot)
 
+        let badgeBg = NSView(frame: NSRect(x: pad + 31, y: pad + (height - 22) / 2, width: 42, height: 22))
+        badgeBg.wantsLayer = true
+        badgeBg.layer?.cornerRadius = 11
+        badgeBg.layer?.masksToBounds = true
+        badgeBg.layer?.backgroundColor = NSColor(calibratedRed: 0.008, green: 0.518, blue: 0.780, alpha: 1).cgColor
+        pill.addSubview(badgeBg)
+
         let badge = NSTextField(labelWithString: "AGY")
+        badge.isBordered = false
+        badge.drawsBackground = false
+        badge.backgroundColor = .clear
         badge.alignment = .center
         badge.font = NSFont.systemFont(ofSize: 10.5, weight: .bold)
         badge.textColor = .white
-        badge.wantsLayer = true
-        badge.layer?.cornerRadius = 9
-        badge.layer?.masksToBounds = true
-        badge.layer?.backgroundColor = NSColor(calibratedRed: 0.008, green: 0.518, blue: 0.780, alpha: 1).cgColor
-        badge.frame = NSRect(x: 31, y: (height - 20) / 2, width: 38, height: 20)
-        pill.addSubview(badge)
+        let badgeH = ceil(badge.fittingSize.height)
+        badge.frame = NSRect(x: 0, y: round((22 - badgeH) / 2), width: 42, height: badgeH)
+        badgeBg.addSubview(badge)
 
         let label = NSTextField(labelWithString: "Idle")
         label.font = NSFont.systemFont(ofSize: 13.5, weight: .medium)
         label.textColor = NSColor(calibratedRed: 0.973, green: 0.980, blue: 0.988, alpha: 1) // #F8FAFC
         label.lineBreakMode = .byTruncatingTail
-        label.frame = NSRect(x: 78, y: (height - 20) / 2 - 1, width: width - 196, height: 20)
+        let labelH = ceil(label.fittingSize.height)
+        label.frame = NSRect(x: pad + 82, y: pad + round((height - labelH) / 2), width: width - 82 - 102 - 20, height: labelH)
         pill.addSubview(label)
 
         let button = NSButton(title: "", target: self, action: #selector(hudButtonClicked))
@@ -467,7 +509,7 @@ final class OverlayManager {
         button.layer?.cornerRadius = 13
         button.layer?.masksToBounds = true
         button.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.16).cgColor
-        button.frame = NSRect(x: width - 108, y: (height - 26) / 2, width: 96, height: 26)
+        button.frame = NSRect(x: pad + width - 108, y: pad + (height - 26) / 2, width: 96, height: 26)
         pill.addSubview(button)
 
         panel.contentView = pill
@@ -476,6 +518,7 @@ final class OverlayManager {
         self.hudPanel = panel
         self.hudPillView = pill
         self.hudDot = dot
+        self.hudBadgeBg = badgeBg
         self.hudBadge = badge
         self.hudLabel = label
         self.hudButton = button
@@ -506,15 +549,18 @@ final class OverlayManager {
     private func repositionHUDPanel(for targetQuartzRect: CGRect? = nil) {
         guard let panel = hudPanel else { return }
         guard let screen = screenContaining(quartzRect: targetQuartzRect ?? targetWindowGlowRect ?? windowGlowRect) else { return }
+        let pad = HUDPillView.shadowPad
         let visible = screen.visibleFrame
+        let pillHeight = panel.frame.height - pad * 2
         let x = visible.midX - panel.frame.width / 2
-        let y = visible.maxY - panel.frame.height - 14
+        let y = visible.maxY - pillHeight - 14 - pad
         panel.setFrameOrigin(NSPoint(x: round(x), y: round(y)))
+        let visiblePillFrame = panel.frame.insetBy(dx: pad, dy: pad)
         let quartzRect = NSRect(
-            x: panel.frame.origin.x,
-            y: primaryDisplayHeight() - panel.frame.origin.y - panel.frame.height,
-            width: panel.frame.width,
-            height: panel.frame.height
+            x: visiblePillFrame.origin.x,
+            y: primaryDisplayHeight() - visiblePillFrame.origin.y - visiblePillFrame.height,
+            width: visiblePillFrame.width,
+            height: visiblePillFrame.height
         )
         hudFrameLock.lock()
         cachedHUDFrameQuartz = quartzRect
@@ -752,54 +798,54 @@ final class OverlayManager {
         // Dynamic pill width (390...540) to avoid cutting off useful text
         let textAttrs: [NSAttributedString.Key: Any] = [.font: label.font ?? NSFont.systemFont(ofSize: 13.5, weight: .medium)]
         let measuredWidth = ceil((displayText as NSString).size(withAttributes: textAttrs).width)
+        let labelH = ceil(label.fittingSize.height)
         let btnWidth: CGFloat = isPaused ? 78 : 102
-        let desiredWidth = max(390, min(540, 78 + measuredWidth + 18 + btnWidth + 12))
+        let pad = HUDPillView.shadowPad
+        let desiredWidth = max(390, min(540, 82 + measuredWidth + 18 + btnWidth + 12))
         let height: CGFloat = 44
+        let panelWidth = desiredWidth + pad * 2
+        let panelHeight = height + pad * 2
 
-        panel.setContentSize(NSSize(width: desiredWidth, height: height))
-        pill.frame = NSRect(x: 0, y: 0, width: desiredWidth, height: height)
-        label.frame = NSRect(x: 78, y: (height - 20) / 2 - 1, width: desiredWidth - 78 - btnWidth - 20, height: 20)
-        button.frame = NSRect(x: desiredWidth - btnWidth - 10, y: (height - 26) / 2, width: btnWidth, height: 26)
+        panel.setContentSize(NSSize(width: panelWidth, height: panelHeight))
+        pill.frame = NSRect(x: 0, y: 0, width: panelWidth, height: panelHeight)
+        pill.needsDisplay = true
+        label.frame = NSRect(x: pad + 82, y: pad + round((height - labelH) / 2), width: desiredWidth - 82 - btnWidth - 20, height: labelH)
+        button.frame = NSRect(x: pad + desiredWidth - btnWidth - 10, y: pad + (height - 26) / 2, width: btnWidth, height: 26)
+
+        let centerParagraph = NSMutableParagraphStyle()
+        centerParagraph.alignment = .center
+        let btnAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
+            .foregroundColor: NSColor.white,
+            .paragraphStyle: centerParagraph
+        ]
 
         if isPaused {
             hudDot?.layer?.backgroundColor = NSColor(calibratedRed: 0.961, green: 0.620, blue: 0.043, alpha: 1).cgColor // #F59E0B
             hudBadge?.stringValue = "暂停"
-            hudBadge?.layer?.backgroundColor = NSColor(calibratedRed: 0.851, green: 0.467, blue: 0.024, alpha: 1).cgColor // #D97706
-            pill.layer?.borderColor = NSColor(calibratedRed: 0.961, green: 0.620, blue: 0.043, alpha: 0.95).cgColor
+            hudBadgeBg?.layer?.backgroundColor = NSColor(calibratedRed: 0.851, green: 0.467, blue: 0.024, alpha: 1).cgColor // #D97706
+            pill.borderColor = NSColor(calibratedRed: 0.961, green: 0.620, blue: 0.043, alpha: 0.95)
             button.layer?.backgroundColor = NSColor(calibratedRed: 0.918, green: 0.345, blue: 0.047, alpha: 0.95).cgColor // #EA580C
-            button.attributedTitle = NSAttributedString(
-                string: "▶ 继续",
-                attributes: [
-                    .font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
-                    .foregroundColor: NSColor.white
-                ]
-            )
+            button.attributedTitle = NSAttributedString(string: "▶ 继续", attributes: btnAttrs)
         } else if isAPI {
             hudDot?.layer?.backgroundColor = NSColor(calibratedRed: 0.506, green: 0.549, blue: 0.973, alpha: 1).cgColor // #818CF8
             hudBadge?.stringValue = "API"
-            hudBadge?.layer?.backgroundColor = NSColor(calibratedRed: 0.388, green: 0.400, blue: 0.945, alpha: 1).cgColor // #6366F1
-            pill.layer?.borderColor = NSColor(calibratedRed: 0.506, green: 0.549, blue: 0.973, alpha: 0.92).cgColor
+            hudBadgeBg?.layer?.backgroundColor = NSColor(calibratedRed: 0.388, green: 0.400, blue: 0.945, alpha: 1).cgColor // #6366F1
+            pill.borderColor = NSColor(calibratedRed: 0.506, green: 0.549, blue: 0.973, alpha: 0.92)
             button.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.16).cgColor
-            button.attributedTitle = NSAttributedString(
-                string: "⏸ 暂停 Esc",
-                attributes: [
-                    .font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
-                    .foregroundColor: NSColor.white
-                ]
-            )
+            button.attributedTitle = NSAttributedString(string: "⏸ 暂停 Esc", attributes: btnAttrs)
         } else {
             hudDot?.layer?.backgroundColor = NSColor(calibratedRed: 0.220, green: 0.741, blue: 0.973, alpha: 1).cgColor // #38BDF8
             hudBadge?.stringValue = "AGY"
-            hudBadge?.layer?.backgroundColor = NSColor(calibratedRed: 0.008, green: 0.518, blue: 0.780, alpha: 1).cgColor // #0284C7
-            pill.layer?.borderColor = NSColor(calibratedRed: 0.220, green: 0.741, blue: 0.973, alpha: 0.92).cgColor
+            hudBadgeBg?.layer?.backgroundColor = NSColor(calibratedRed: 0.008, green: 0.518, blue: 0.780, alpha: 1).cgColor // #0284C7
+            pill.borderColor = NSColor(calibratedRed: 0.220, green: 0.741, blue: 0.973, alpha: 0.92)
             button.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.16).cgColor
-            button.attributedTitle = NSAttributedString(
-                string: "⏸ 暂停 Esc",
-                attributes: [
-                    .font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
-                    .foregroundColor: NSColor.white
-                ]
-            )
+            button.attributedTitle = NSAttributedString(string: "⏸ 暂停 Esc", attributes: btnAttrs)
+        }
+
+        if let badge = hudBadge {
+            let badgeH = ceil(badge.fittingSize.height)
+            badge.frame = NSRect(x: 0, y: round((22 - badgeH) / 2), width: 42, height: badgeH)
         }
 
         repositionHUDPanel()
