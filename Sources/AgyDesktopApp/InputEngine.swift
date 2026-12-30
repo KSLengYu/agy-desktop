@@ -37,9 +37,11 @@ final class InputEngine {
         return (hit, name.isEmpty ? bid : name)
     }
 
-    private func ensureNotProtectedApp(allowProtected: Bool, targetPid: Int32? = nil) throws {
+    private func ensureNotProtectedApp(allowProtected: Bool, targetPid: Int32? = nil, checkFrontmost: Bool = true) throws {
         guard AgyConfigStore.shared.protectTerminals && !allowProtected else { return }
+        var checkedTarget = false
         if let pid = targetPid, let targetApp = NSRunningApplication(processIdentifier: pid) {
+            checkedTarget = true
             let (blocked, label) = isProtectedApp(targetApp)
             if blocked {
                 throw DesktopError(
@@ -48,6 +50,7 @@ final class InputEngine {
                 )
             }
         }
+        guard checkFrontmost || !checkedTarget else { return }
         guard let front = NSWorkspace.shared.frontmostApplication else { return }
         let (blocked, label) = isProtectedApp(front)
         if blocked {
@@ -432,7 +435,7 @@ final class InputEngine {
         // Try strict background AXSetValue if requested
         if methodLower == "background", let ref, !clear, !pressEnter {
             let rec = try? AccessibilityEngine.shared.resolveRef(ref)
-            try ensureNotProtectedApp(allowProtected: allowProtected, targetPid: rec?.pid)
+            try ensureNotProtectedApp(allowProtected: allowProtected, targetPid: rec?.pid, checkFrontmost: rec?.pid == nil)
             if AccessibilityEngine.shared.setElementValue(ref: ref, value: text) {
                 if let rec {
                     let center = CGPoint(x: rec.frame.midX, y: rec.frame.midY)
@@ -806,10 +809,13 @@ final class InputEngine {
             cgBtn = .left
         }
 
-        OverlayManager.shared.moveCursor(to: pt, label: isDown ? "AGY · Down" : "AGY · Up", duration: 0.08)
-        if let move = CGEvent(mouseEventSource: eventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: cgBtn) {
-            tag(move)
-            move.post(tap: .cghidEventTap)
+        // When releasing a held button while paused, only post the release event without moving the cursor or HUD.
+        if !(!isDown && SafetyMonitor.shared.isPaused) {
+            OverlayManager.shared.moveCursor(to: pt, label: isDown ? "AGY · Down" : "AGY · Up", duration: 0.08)
+            if let move = CGEvent(mouseEventSource: eventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: cgBtn) {
+                tag(move)
+                move.post(tap: .cghidEventTap)
+            }
         }
         if let ev = CGEvent(mouseEventSource: eventSource, mouseType: evType, mouseCursorPosition: pt, mouseButton: cgBtn) {
             ev.flags = flags

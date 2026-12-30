@@ -514,7 +514,15 @@ async function callDaemon(method, params, timeoutMs = 15000) {
     const dropped = code === "EPIPE" || code === "ECONNRESET" || /closed connection/i.test(msg);
     if (dropped && (err.agyWriteFailed || IDEMPOTENT_READ_METHODS.has(method))) {
       resetPersistentSocket(err);
-      return await sendOnce(method, params, timeoutMs);
+      try {
+        return await sendOnce(method, params, timeoutMs);
+      } catch (retryErr) {
+        if (retryErr && (retryErr.code === "ENOENT" || retryErr.code === "ECONNREFUSED")) {
+          await ensureDaemonRunning();
+          return await sendOnce(method, params, timeoutMs);
+        }
+        throw retryErr;
+      }
     }
     throw err;
   }
