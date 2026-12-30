@@ -2,8 +2,14 @@ import Foundation
 import Darwin
 
 final class SocketServer {
+    private static let maxBufferBytes = 8 * 1024 * 1024
+    private static let maxConcurrentConnections = 16
+
     private let socketPath: String
+    private let stateLock = NSLock()
     private var serverFD: Int32 = -1
+    private var lockFD: Int32 = -1
+    private var activeConnections = 0
     private var acceptQueue = DispatchQueue(label: "dev.agy.desktop.socket.accept", qos: .userInteractive)
     private var clientQueue = DispatchQueue(label: "dev.agy.desktop.socket.clients", qos: .userInitiated, attributes: .concurrent)
     private var running = false
@@ -12,6 +18,41 @@ final class SocketServer {
     init(socketPath: String, handler: @escaping (RPCRequest) -> RPCResponse) {
         self.socketPath = socketPath
         self.handler = handler
+    }
+
+    private func isRunning() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return running
+    }
+
+    private func currentServerFD() -> Int32 {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return serverFD
+    }
+
+    private func acquireConnectionSlot() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard activeConnections < SocketServer.maxConcurrentConnections else { return false }
+        activeConnections += 1
+        return true
+    }
+
+    private func releaseConnectionSlot() {
+        stateLock.lock()
+        activeConnections = max(0, activeConnections - 1)
+        stateLock.unlock()
+    }
+
+    private func configureClientSocket(_ fd: Int32) {
+        var noSigPipe: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        var sendTV = timeval(tv_sec: 5, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sendTV, socklen_t(MemoryLayout<timeval>.size))
+        var recvTV = timeval(tv_sec: 1, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &recvTV, socklen_t(MemoryLayout<timeval>.size))
     }
 
     static func isExistingDaemonAlive(at path: String) -> Bool {
@@ -39,6 +80,22 @@ final class SocketServer {
 
     func start() throws -> Bool {
         try AgyPaths.ensureDirectories()
+
+        let lockPath = socketPath + ".lock"
+        let acquiredLockFD = open(lockPath, O_CREAT | O_RDWR, 0o600)
+        if acquiredLockFD >= 0 {
+            if flock(acquiredLockFD, LOCK_EX | LOCK_NB) != 0 {
+                close(acquiredLockFD)
+                return false
+            }
+        }
+        var keptLock = false
+        defer {
+            if !keptLock && acquiredLockFD >= 0 {
+                flock(acquiredLockFD, LOCK_UN)
+                close(acquiredLockFD)
+            }
+        }
 
         if FileManager.default.fileExists(atPath: socketPath) {
             if SocketServer.isExistingDaemonAlive(at: socketPath) {
@@ -86,8 +143,12 @@ final class SocketServer {
             throw DesktopError("socket_error", "listen() failed: \(errStr)")
         }
 
+        stateLock.lock()
         serverFD = fd
+        lockFD = acquiredLockFD
         running = true
+        stateLock.unlock()
+        keptLock = true
 
         acceptQueue.async { [weak self] in
             self?.acceptLoop()
@@ -96,32 +157,66 @@ final class SocketServer {
     }
 
     func stop() {
+        stateLock.lock()
+        let wasRunning = running
+        let fd = serverFD
+        let lfd = lockFD
         running = false
-        if serverFD >= 0 {
-            close(serverFD)
-            serverFD = -1
+        serverFD = -1
+        lockFD = -1
+        stateLock.unlock()
+
+        if fd >= 0 {
+            shutdown(fd, SHUT_RDWR)
+            close(fd)
         }
-        unlink(socketPath)
+        if wasRunning || fd >= 0 {
+            unlink(socketPath)
+        }
+        if lfd >= 0 {
+            flock(lfd, LOCK_UN)
+            close(lfd)
+        }
     }
 
     private func acceptLoop() {
-        while running && serverFD >= 0 {
+        while true {
+            stateLock.lock()
+            let shouldRun = running
+            let fd = serverFD
+            stateLock.unlock()
+            guard shouldRun && fd >= 0 else { break }
+
             var clientAddr = sockaddr_un()
             var clientLen = socklen_t(MemoryLayout<sockaddr_un>.size)
             let clientFD = withUnsafeMutablePointer(to: &clientAddr) {
                 $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    accept(serverFD, $0, &clientLen)
+                    accept(fd, $0, &clientLen)
                 }
             }
             if clientFD < 0 {
-                if !running { break }
+                if !isRunning() { break }
                 if errno == EINTR { continue }
+                if errno == EBADF || errno == EINVAL { break }
                 Thread.sleep(forTimeInterval: 0.05)
                 continue
             }
 
+            configureClientSocket(clientFD)
+            guard acquireConnectionSlot() else {
+                let busy = Data("{\"id\":null,\"ok\":false,\"error\":{\"code\":\"server_busy\",\"message\":\"Too many concurrent connections\"}}\n".utf8)
+                writeAll(fd: clientFD, data: busy)
+                close(clientFD)
+                continue
+            }
+
             clientQueue.async { [weak self] in
-                self?.handleClient(fd: clientFD)
+                guard let self else {
+                    close(clientFD)
+                    return
+                }
+                defer { self.releaseConnectionSlot() }
+                self.handleClient(fd: clientFD)
             }
         }
     }
@@ -133,9 +228,19 @@ final class SocketServer {
         let decoder = JSONDecoder()
         let encoder = JSONEncoder()
 
-        while running {
+        while isRunning() {
             let n = recv(fd, &chunk, chunk.count, 0)
-            if n <= 0 {
+            if n < 0 {
+                if errno == EINTR { continue }
+                if errno == EAGAIN || errno == EWOULDBLOCK { continue }
+                break
+            }
+            if n == 0 {
+                break
+            }
+            if readBuffer.count + n > SocketServer.maxBufferBytes {
+                let errLine = Data("{\"id\":null,\"ok\":false,\"error\":{\"code\":\"request_too_large\",\"message\":\"Request exceeds 8MB limit\"}}\n".utf8)
+                writeAll(fd: fd, data: errLine)
                 break
             }
             readBuffer.append(contentsOf: chunk[0..<n])
@@ -156,6 +261,9 @@ final class SocketServer {
                 if var outData = try? encoder.encode(response) {
                     outData.append(0x0A)
                     writeAll(fd: fd, data: outData)
+                } else {
+                    let fallback = Data("{\"id\":null,\"ok\":false,\"error\":{\"code\":\"internal_error\",\"message\":\"Failed to encode RPC response\"}}\n".utf8)
+                    writeAll(fd: fd, data: fallback)
                 }
             }
         }

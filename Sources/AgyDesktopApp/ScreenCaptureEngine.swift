@@ -10,6 +10,7 @@ final class ScreenCaptureEngine {
     private let lock = NSLock()
     private var lastCaptureBounds: CGRect?
     private var lastImageSize: CGSize?
+    private var shotSeq: UInt64 = 0
     private let maxShotsKept = 50
 
     private init() {}
@@ -194,7 +195,8 @@ final class ScreenCaptureEngine {
                     includeText: false,
                     ocr: ocr,
                     preCapturedImage: cgImage,
-                    preCapturedBounds: captureBounds
+                    preCapturedBounds: captureBounds,
+                    updateDiffBaseline: false
                 )
             }
         } else {
@@ -217,14 +219,16 @@ final class ScreenCaptureEngine {
                 if let frontWin = WindowManager.shared.findWindow(windowId: nil, pid: nil, app: nil) {
                     resolvedWindowId = frontWin.windowId
                     resolvedApp = frontWin.app
+                    let cropped = cropImage(cgImage, imageBounds: captureBounds, to: frontWin.bounds.cgRect)
                     snapshotResult = try? AccessibilityEngine.shared.snapshotUI(
                         windowId: frontWin.windowId,
                         maxElements: 120,
                         maxDepth: 12,
                         includeText: false,
                         ocr: ocr,
-                        preCapturedImage: cgImage,
-                        preCapturedBounds: captureBounds
+                        preCapturedImage: cropped?.image,
+                        preCapturedBounds: cropped?.bounds,
+                        updateDiffBaseline: false
                     )
                 }
             }
@@ -270,7 +274,11 @@ final class ScreenCaptureEngine {
         // Save to ~/.agy-desktop/shots/
         try AgyPaths.ensureDirectories()
         let ms = Int64(Date().timeIntervalSince1970 * 1000)
-        let shotURL = AgyPaths.shotsDir.appendingPathComponent("shot-\(ms).\(ext)")
+        lock.lock()
+        shotSeq &+= 1
+        let seq = shotSeq
+        lock.unlock()
+        let shotURL = AgyPaths.shotsDir.appendingPathComponent("shot-\(ms)-\(seq).\(ext)")
         try encodedData.write(to: shotURL, options: .atomic)
         pruneOldShots()
 
@@ -293,13 +301,13 @@ final class ScreenCaptureEngine {
 
     private func fetchShareableContent() throws -> SCShareableContent {
         let sem = DispatchSemaphore(value: 0)
-        var result: SCShareableContent?
-        var outError: Error?
+        let box = LockedBox<Result<SCShareableContent, Error>?>(nil)
         Task.detached {
             do {
-                result = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                box.set(.success(content))
             } catch {
-                outError = error
+                box.set(.failure(error))
             }
             sem.signal()
         }
@@ -307,24 +315,25 @@ final class ScreenCaptureEngine {
         if waited == .timedOut {
             throw DesktopError("screencapture_timeout", "Timed out waiting for SCShareableContent")
         }
-        if let err = outError {
+        switch box.get() {
+        case .success(let content):
+            return content
+        case .failure(let err):
             throw DesktopError("screen_recording_permission_required", "ScreenCaptureKit error: \(err.localizedDescription). Check Screen Recording permission for AgyDesktop.")
-        }
-        guard let content = result else {
+        case .none:
             throw DesktopError("screencapture_failed", "SCShareableContent returned nil")
         }
-        return content
     }
 
     private func captureWithSCScreenshotManager(filter: SCContentFilter, config: SCStreamConfiguration) throws -> CGImage {
         let sem = DispatchSemaphore(value: 0)
-        var outImage: CGImage?
-        var outError: Error?
+        let box = LockedBox<Result<CGImage, Error>?>(nil)
         Task.detached {
             do {
-                outImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+                let img = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+                box.set(.success(img))
             } catch {
-                outError = error
+                box.set(.failure(error))
             }
             sem.signal()
         }
@@ -332,13 +341,35 @@ final class ScreenCaptureEngine {
         if waited == .timedOut {
             throw DesktopError("screencapture_timeout", "Timed out waiting for SCScreenshotManager.captureImage")
         }
-        if let err = outError {
+        switch box.get() {
+        case .success(let img):
+            return img
+        case .failure(let err):
             throw DesktopError("screencapture_failed", "Screen capture failed: \(err.localizedDescription)")
-        }
-        guard let img = outImage else {
+        case .none:
             throw DesktopError("screencapture_failed", "SCScreenshotManager returned nil image")
         }
-        return img
+    }
+
+    private func cropImage(_ image: CGImage, imageBounds: CGRect, to targetBounds: CGRect) -> (image: CGImage, bounds: CGRect)? {
+        let clipped = targetBounds.intersection(imageBounds)
+        guard !clipped.isNull, clipped.width >= 4, clipped.height >= 4,
+              imageBounds.width > 0, imageBounds.height > 0 else {
+            return nil
+        }
+        let scaleX = CGFloat(image.width) / imageBounds.width
+        let scaleY = CGFloat(image.height) / imageBounds.height
+        let pxRect = CGRect(
+            x: floor((clipped.origin.x - imageBounds.origin.x) * scaleX),
+            y: floor((clipped.origin.y - imageBounds.origin.y) * scaleY),
+            width: ceil(clipped.width * scaleX),
+            height: ceil(clipped.height * scaleY)
+        ).intersection(CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        guard !pxRect.isNull, pxRect.width >= 4, pxRect.height >= 4,
+              let sub = image.cropping(to: pxRect) else {
+            return nil
+        }
+        return (sub, clipped)
     }
 
     private func pickDisplay(from displays: [SCDisplay], containing region: CGRect?, preferredIndex: Int?) -> SCDisplay? {
@@ -356,16 +387,6 @@ final class ScreenCaptureEngine {
         return displays.first(where: { $0.displayID == mainId }) ?? displays.first
     }
 
-    private func backingScale(for displayId: CGDirectDisplayID) -> CGFloat {
-        for screen in NSScreen.screens {
-            if let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
-               num.uint32Value == displayId {
-                return min(2.0, max(1.0, screen.backingScaleFactor))
-            }
-        }
-        return 1.0
-    }
-
     private func scaledSize(for size: CGSize, maxDimension: Int) -> CGSize {
         let maxD = CGFloat(maxDimension)
         let longest = max(size.width, size.height)
@@ -375,29 +396,6 @@ final class ScreenCaptureEngine {
         }
         let ratio = maxD / longest
         return CGSize(width: max(1, round(size.width * ratio)), height: max(1, round(size.height * ratio)))
-    }
-
-    private func scaleDown(image: CGImage, maxDimension: Int) -> CGImage {
-        let origSize = CGSize(width: image.width, height: image.height)
-        let target = scaledSize(for: origSize, maxDimension: maxDimension)
-        if Int(target.width) == image.width && Int(target.height) == image.height {
-            return image
-        }
-        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
-              let ctx = CGContext(
-                  data: nil,
-                  width: Int(target.width),
-                  height: Int(target.height),
-                  bitsPerComponent: 8,
-                  bytesPerRow: 0,
-                  space: colorSpace,
-                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-              ) else {
-            return image
-        }
-        ctx.interpolationQuality = .high
-        ctx.draw(image, in: CGRect(origin: .zero, size: target))
-        return ctx.makeImage() ?? image
     }
 
     // MARK: - Coordinate Grid Ruler & Set-of-Mark Annotation

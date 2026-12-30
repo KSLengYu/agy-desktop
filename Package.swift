@@ -1,5 +1,11 @@
 // swift-tools-version: 5.10
+import Foundation
 import PackageDescription
+
+let infoPlistPath = URL(fileURLWithPath: #filePath)
+    .deletingLastPathComponent()
+    .appendingPathComponent("Info.plist")
+    .path
 
 let package = Package(
     name: "AgyDesktop",
@@ -20,7 +26,8 @@ let package = Package(
                 .linkedFramework("ScreenCaptureKit"),
                 .linkedFramework("QuartzCore"),
                 .linkedFramework("UniformTypeIdentifiers"),
-                .linkedFramework("Vision")
+                .linkedFramework("Vision"),
+                .unsafeFlags(["-Xlinker", "-sectcreate", "-Xlinker", "__TEXT", "-Xlinker", "__info_plist", "-Xlinker", infoPlistPath])
             ]
         )
     ]

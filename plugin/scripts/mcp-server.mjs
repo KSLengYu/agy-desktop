@@ -304,7 +304,7 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        goal: { type: "string", description: "Clear task goal to accomplish on the macOS desktop." },
+        goal: { type: "string", description: "Clear task goal to accomplish on the macOS desktop (required unless resuming a pending_call)." },
         app: { type: "string", description: "Optional initial macOS app name or bundle ID to open/focus." },
         window_id: { type: "integer", description: "Optional initial CGWindowID to focus and capture." },
         scope: {
@@ -327,7 +327,6 @@ const TOOLS = [
           description: "Exact pending_call object returned by a prior needs_confirmation response."
         }
       },
-      required: ["goal"],
       additionalProperties: false
     }
   }
@@ -341,14 +340,22 @@ function sleep(ms) {
 
 let persistentSocket = null;
 let connectPromise = null;
-let persistentBuf = "";
+let persistentBuf = Buffer.alloc(0);
 let nextReqSeq = 1;
 const pendingRequests = new Map();
+const IDEMPOTENT_READ_METHODS = new Set([
+  "status",
+  "list_windows",
+  "snapshot_ui",
+  "screenshot",
+  "cursor_get",
+  "clipboard_get"
+]);
 
 function resetPersistentSocket(err) {
   const sock = persistentSocket;
   persistentSocket = null;
-  persistentBuf = "";
+  persistentBuf = Buffer.alloc(0);
   if (sock) {
     sock.removeAllListeners();
     sock.destroy();
@@ -375,13 +382,13 @@ function getOrConnectSocket() {
       connected = true;
       sock.setNoDelay(true);
       persistentSocket = sock;
-      persistentBuf = "";
+      persistentBuf = Buffer.alloc(0);
       sock.on("data", (chunk) => {
-        persistentBuf += chunk.toString("utf8");
+        persistentBuf = Buffer.concat([persistentBuf, chunk]);
         let nl;
-        while ((nl = persistentBuf.indexOf("\n")) !== -1) {
-          const line = persistentBuf.slice(0, nl).trim();
-          persistentBuf = persistentBuf.slice(nl + 1);
+        while ((nl = persistentBuf.indexOf(0x0a)) !== -1) {
+          const line = persistentBuf.subarray(0, nl).toString("utf8").trim();
+          persistentBuf = persistentBuf.subarray(nl + 1);
           if (!line) continue;
           let parsed;
           try {
@@ -425,11 +432,14 @@ async function sendOnce(method, params, timeoutMs) {
     const payload = JSON.stringify({ id: reqId, method, params: params || {} }) + "\n";
     const timer = setTimeout(() => {
       pendingRequests.delete(reqId);
-      reject(new Error(`AgyDesktop daemon timeout after ${timeoutMs}ms on '${method}'`));
+      const tErr = new Error(`AgyDesktop daemon timeout after ${timeoutMs}ms on '${method}'`);
+      tErr.code = "ETIMEDOUT";
+      reject(tErr);
     }, timeoutMs);
     pendingRequests.set(reqId, { resolve, reject, timer });
     sock.write(payload, (err) => {
       if (err) {
+        err.agyWriteFailed = true;
         const entry = pendingRequests.get(reqId);
         if (entry) {
           clearTimeout(entry.timer);
@@ -468,7 +478,14 @@ async function ensureDaemonRunning() {
         return;
       } catch (retryErr) {
         lastErr = retryErr;
-        if (retryErr && retryErr.code !== "ENOENT" && retryErr.code !== "ECONNREFUSED") {
+        const retryable = !retryErr ||
+          retryErr.code === "ENOENT" ||
+          retryErr.code === "ECONNREFUSED" ||
+          retryErr.code === "ETIMEDOUT" ||
+          retryErr.code === "EPIPE" ||
+          retryErr.code === "ECONNRESET" ||
+          /timeout|closed connection/i.test(retryErr.message || "");
+        if (!retryable) {
           throw retryErr;
         }
       }
@@ -489,12 +506,38 @@ async function callDaemon(method, params, timeoutMs = 15000) {
     return await sendOnce(method, params, timeoutMs);
   } catch (err) {
     const code = err && err.code;
-    if (code !== "ENOENT" && code !== "ECONNREFUSED") {
-      throw err;
+    const msg = err && err.message ? err.message : "";
+    if (code === "ENOENT" || code === "ECONNREFUSED") {
+      await ensureDaemonRunning();
+      return await sendOnce(method, params, timeoutMs);
     }
-    await ensureDaemonRunning();
-    return await sendOnce(method, params, timeoutMs);
+    const dropped = code === "EPIPE" || code === "ECONNRESET" || /closed connection/i.test(msg);
+    if (dropped && (err.agyWriteFailed || IDEMPOTENT_READ_METHODS.has(method))) {
+      resetPersistentSocket(err);
+      return await sendOnce(method, params, timeoutMs);
+    }
+    throw err;
   }
+}
+
+function estimateBatchTimeoutMs(actions) {
+  let estimatedMs = 0;
+  for (const step of Array.isArray(actions) ? actions : []) {
+    const op = String(step?.op ?? step?.action ?? "").toLowerCase();
+    if (op === "wait" || op === "sleep") {
+      const ms = Number(step?.ms ?? 300);
+      estimatedMs += Number.isFinite(ms) ? Math.max(0, Math.min(10000, ms)) : 300;
+    } else if (op === "drag") {
+      const ms = Number(step?.duration_ms ?? 220);
+      estimatedMs += (Number.isFinite(ms) ? Math.max(120, Math.min(2000, ms)) : 220) + 500;
+    } else if (op === "click") {
+      const ms = Number(step?.hold_ms ?? 0);
+      estimatedMs += (Number.isFinite(ms) ? Math.max(0, Math.min(5000, ms)) : 0) + 400;
+    } else {
+      estimatedMs += 400;
+    }
+  }
+  return Math.max(30000, Math.min(180000, estimatedMs + 15000));
 }
 
 // MARK: - Tool Routing
@@ -726,7 +769,8 @@ async function executeTool(name, args = {}) {
     }
 
     case "desktop_batch": {
-      resp = await callDaemon("batch", { actions: args.actions || [] }, 30000);
+      const actions = args.actions || [];
+      resp = await callDaemon("batch", { actions }, estimateBatchTimeoutMs(actions));
       break;
     }
 

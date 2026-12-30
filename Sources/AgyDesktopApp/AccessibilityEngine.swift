@@ -19,6 +19,18 @@ struct AXElementRecord {
     let isSecure: Bool
 }
 
+private struct AXElementKey: Hashable {
+    let element: AXUIElement
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(CFHash(element))
+    }
+
+    static func == (lhs: AXElementKey, rhs: AXElementKey) -> Bool {
+        CFEqual(lhs.element, rhs.element)
+    }
+}
+
 private typealias AXUIElementGetWindowFn = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
 
 final class AccessibilityEngine {
@@ -117,7 +129,8 @@ final class AccessibilityEngine {
         ocr: String = "auto",
         diff: Bool = false,
         preCapturedImage: CGImage? = nil,
-        preCapturedBounds: CGRect? = nil
+        preCapturedBounds: CGRect? = nil,
+        updateDiffBaseline: Bool = true
     ) throws -> SnapshotResultDTO {
         try requireTrusted()
 
@@ -152,6 +165,7 @@ final class AccessibilityEngine {
             }
 
             var queue: [QueueNode] = [QueueNode(element: axWindow, depth: 0, inWebArea: false)]
+            var visited: Set<AXElementKey> = [AXElementKey(element: axWindow)]
             var head = 0
             var visitedCount = 0
             let maxVisited = 1200
@@ -283,7 +297,10 @@ final class AccessibilityEngine {
                 if node.depth < clampedDepth {
                     if let children = readChildren(el) {
                         for child in children {
-                            queue.append(QueueNode(element: child, depth: node.depth + 1, inWebArea: nowInWeb))
+                            let key = AXElementKey(element: child)
+                            if visited.insert(key).inserted {
+                                queue.append(QueueNode(element: child, depth: node.depth + 1, inWebArea: nowInWeb))
+                            }
                         }
                     }
                 }
@@ -360,8 +377,10 @@ final class AccessibilityEngine {
         lock.lock()
         let prevWid = lastSnapshotWindowId
         let prevMap = lastSnapshotLinesByKey
-        lastSnapshotWindowId = targetWindow.windowId
-        lastSnapshotLinesByKey = newLinesByKey
+        if updateDiffBaseline {
+            lastSnapshotWindowId = targetWindow.windowId
+            lastSnapshotLinesByKey = newLinesByKey
+        }
         lock.unlock()
 
         let text: String
@@ -415,16 +434,32 @@ final class AccessibilityEngine {
                 throw DesktopError("stale_ref", "Element ref '\(key)' changed role (was \(rec.role) '\(rec.label)', now \(liveRole)). Call desktop_snapshot again.")
             }
             if !rec.label.isEmpty {
-                let liveAttrs = axMultipleAttributes(rec.axElement, [
+                var attrsToRead = [
                     kAXTitleAttribute as String,
                     kAXDescriptionAttribute as String,
                     kAXPlaceholderValueAttribute as String
-                ])
+                ]
+                if rec.role == "AXStaticText" {
+                    attrsToRead.append(kAXValueAttribute as String)
+                }
+                let liveAttrs = axMultipleAttributes(rec.axElement, attrsToRead)
                 let liveTitle = cleanString(liveAttrs[kAXTitleAttribute as String] as? String)
                 let liveDesc = cleanString(liveAttrs[kAXDescriptionAttribute as String] as? String)
                 let livePlaceholder = cleanString(liveAttrs[kAXPlaceholderValueAttribute as String] as? String)
-                let liveLabel = liveTitle ?? liveDesc ?? livePlaceholder ?? ""
-                if !liveLabel.isEmpty && liveLabel != rec.label {
+                let liveValue: String?
+                if rec.role == "AXStaticText" {
+                    if let s = liveAttrs[kAXValueAttribute as String] as? String {
+                        liveValue = cleanString(s)
+                    } else if let n = liveAttrs[kAXValueAttribute as String] as? NSNumber {
+                        liveValue = n.stringValue
+                    } else {
+                        liveValue = nil
+                    }
+                } else {
+                    liveValue = nil
+                }
+                let liveLabel = liveTitle ?? liveDesc ?? livePlaceholder ?? liveValue ?? ""
+                if liveLabel != rec.label {
                     throw DesktopError("stale_ref", "Element ref '\(key)' changed label (was \(rec.role) '\(rec.label)', now '\(liveLabel)'). Call desktop_snapshot again.")
                 }
             }
@@ -507,7 +542,8 @@ final class AccessibilityEngine {
         }
 
         let appEl = AXUIElementCreateApplication(targetPid)
-        guard let menuBarObj = axAttribute(appEl, kAXMenuBarAttribute as String) else {
+        guard let menuBarObj = axAttribute(appEl, kAXMenuBarAttribute as String),
+              CFGetTypeID(menuBarObj) == AXUIElementGetTypeID() else {
             throw DesktopError("menu_bar_not_found", "App \(targetAppName) does not expose an AXMenuBar")
         }
         let menuBar = menuBarObj as! AXUIElement
@@ -674,33 +710,11 @@ final class AccessibilityEngine {
         lines.append("Snapshot \(snapshotId) | \(window.app) (wid=\(window.windowId), pid=\(window.pid)) \"\(window.title)\" [\(Int(window.bounds.x)),\(Int(window.bounds.y)) \(Int(window.bounds.width))x\(Int(window.bounds.height))]")
         var ocrHeaderPrinted = false
         for el in elements {
-            if el.role == "OCRText" {
-                if !ocrHeaderPrinted {
-                    ocrHeaderPrinted = true
-                    lines.append("--- OCR fallback (\(ocrCount) text elements; clickable via ref o1..o\(ocrCount)) ---")
-                }
-                let display = el.title ?? ""
-                lines.append("[\(el.ref)] OCR \"\(display.prefix(100))\" @\(Int(el.bounds.x)),\(Int(el.bounds.y)) \(Int(el.bounds.width))x\(Int(el.bounds.height))")
-                continue
+            if el.role == "OCRText" && !ocrHeaderPrinted {
+                ocrHeaderPrinted = true
+                lines.append("--- OCR fallback (\(ocrCount) text elements; clickable via ref o1..o\(ocrCount)) ---")
             }
-            let shortRole = el.role.hasPrefix("AX") ? String(el.role.dropFirst(2)) : el.role
-            var parts: [String] = ["[\(el.ref)]", shortRole]
-            let display = el.title ?? el.label ?? el.placeholder
-            if let d = display, !d.isEmpty {
-                parts.append("\"\(d.prefix(80))\"")
-            }
-            if let v = el.value, !v.isEmpty, v != display {
-                parts.append("val=\"\(v.prefix(60))\"")
-            }
-            var flags: [String] = []
-            if !el.enabled { flags.append("disabled") }
-            if el.focused { flags.append("focused") }
-            if el.inWebArea { flags.append("web") }
-            if !flags.isEmpty {
-                parts.append("(\(flags.joined(separator: ",")))")
-            }
-            parts.append("@\(Int(el.bounds.x)),\(Int(el.bounds.y)) \(Int(el.bounds.width))x\(Int(el.bounds.height))")
-            lines.append(parts.joined(separator: " "))
+            lines.append(formatElementLine(el))
         }
         if ocrUsed && !ocrHeaderPrinted {
             lines.append("--- OCR fallback (0 text elements found) ---")

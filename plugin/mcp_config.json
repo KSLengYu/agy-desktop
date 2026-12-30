@@ -1,7 +1,7 @@
 {
   "mcpServers": {
     "desktop": {
-      "command": "/usr/local/bin/node",
+      "command": "node",
       "args": [
         "${PLUGIN_ROOT}/scripts/mcp-server.mjs"
       ],

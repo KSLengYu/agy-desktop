@@ -40,7 +40,7 @@ Use `AgyDesktop` to inspect and control native macOS apps the same way the built
 4. **Capture an annotated screenshot when needed (`desktop_screenshot`)**:
    - Use `desktop_screenshot(window_id: ..., annotate: true)` for visual verification, textless icons, or canvas apps. Frontmost window captures default to `include_popups: true` (display crop padded 16pt) so floating hover/context menus are included automatically.
    - Pass `grid: true` to draw a 100px coordinate ruler matching `coord_space: "image"` directly (handy for clicking small textless icons).
-   - Default `max_dimension` is `1024` and `quality` is `0.72` for lean round-trips.
+   - Default `max_dimension` is `960` and `quality` is `0.65` for lean round-trips.
 
 5. **Act cleanly**:
    - `desktop_click(ref: "e12")` or `desktop_click(ref: "o4")`: in `mode: "auto"` (default), native non-web AX controls try background `AXPress` first with an emerald ripple and virtual cursor glide, then fall back to foreground `CGEventPost` with automatic human cursor restore.

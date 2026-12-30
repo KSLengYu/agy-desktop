@@ -19,31 +19,36 @@ final class Dispatcher {
         }
     }
 
+    private func buildStatusDTO() -> DaemonStatusDTO {
+        DaemonStatusDTO(
+            version: AGY_APP_VERSION,
+            pid: ProcessInfo.processInfo.processIdentifier,
+            socketPath: AgyPaths.socketPath,
+            accessibilityGranted: AXIsProcessTrusted(),
+            screenRecordingGranted: ScreenCaptureEngine.shared.isScreenRecordingGranted(),
+            eventTapActive: SafetyMonitor.shared.isEventTapActive,
+            paused: SafetyMonitor.shared.isPaused,
+            pauseReason: SafetyMonitor.shared.pauseReason,
+            aiActive: SafetyMonitor.shared.isAIActive,
+            lastAction: SafetyMonitor.shared.lastAction,
+            activeSnapshotId: AccessibilityEngine.shared.activeSnapshotId,
+            executionMode: AgyConfigStore.shared.executionMode,
+            protectTerminals: AgyConfigStore.shared.protectTerminals,
+            pauseOnMouseMove: SafetyMonitor.shared.pauseOnMouseMove,
+            primaryDisplayBounds: RectDTO(CGDisplayBounds(CGMainDisplayID()))
+        )
+    }
+
     private func dispatch(method: String, params: [String: AnyCodable]) throws -> AnyCodable {
         switch method {
         case "status":
-            let status = DaemonStatusDTO(
-                version: AGY_APP_VERSION,
-                pid: ProcessInfo.processInfo.processIdentifier,
-                socketPath: AgyPaths.socketPath,
-                accessibilityGranted: AXIsProcessTrusted(),
-                screenRecordingGranted: ScreenCaptureEngine.shared.isScreenRecordingGranted(),
-                eventTapActive: SafetyMonitor.shared.isEventTapActive,
-                paused: SafetyMonitor.shared.isPaused,
-                pauseReason: SafetyMonitor.shared.pauseReason,
-                aiActive: SafetyMonitor.shared.isAIActive,
-                lastAction: SafetyMonitor.shared.lastAction,
-                activeSnapshotId: AccessibilityEngine.shared.activeSnapshotId,
-                executionMode: AgyConfigStore.shared.executionMode,
-                protectTerminals: AgyConfigStore.shared.protectTerminals,
-                pauseOnMouseMove: SafetyMonitor.shared.pauseOnMouseMove,
-                primaryDisplayBounds: RectDTO(CGDisplayBounds(CGMainDisplayID()))
-            )
-            return try AnyCodable.fromEncodable(status)
+            return try AnyCodable.fromEncodable(buildStatusDTO())
 
         case "control":
             let action = (params.string("action") ?? "status").lowercased()
             switch action {
+            case "status":
+                return try AnyCodable.fromEncodable(buildStatusDTO())
             case "pause":
                 SafetyMonitor.shared.pause(reason: params.string("reason") ?? "Paused by client")
                 return AnyCodable(["ok": true, "paused": true])
@@ -137,6 +142,10 @@ final class Dispatcher {
             return try AnyCodable.fromEncodable(snap)
 
         case "screenshot":
+            if params.bool("check_paused") == true && SafetyMonitor.shared.isPaused {
+                let reason = SafetyMonitor.shared.pauseReason ?? "Paused"
+                throw DesktopError("paused", "AI control is paused (\(reason)). Resume via AgyDesktop menu bar or HUD before capturing.")
+            }
             var region: CGRect?
             if let r = params.dict("region"),
                let rx = r.double("x"), let ry = r.double("y"),

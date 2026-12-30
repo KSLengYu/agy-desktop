@@ -22,6 +22,8 @@ final class SafetyMonitor {
     private var runLoopSource: CFRunLoopSource?
     private var tapThread: Thread?
     private var tapRunLoop: CFRunLoop?
+    private var _isStarting = false
+    private var _tapGeneration: UInt64 = 0
 
     var onPauseChanged: ((Bool, String?) -> Void)?
 
@@ -157,26 +159,36 @@ final class SafetyMonitor {
             return
         }
         lock.lock()
-        let alreadyRunning = eventTap != nil && _tapActive
+        let alreadyRunning = (eventTap != nil && _tapActive) || _isStarting
+        if alreadyRunning {
+            lock.unlock()
+            return
+        }
+        _isStarting = true
+        _tapGeneration &+= 1
+        let generation = _tapGeneration
         lock.unlock()
-        if alreadyRunning { return }
-
-        stop()
 
         let thread = Thread { [weak self] in
             guard let self else { return }
-            self.setupEventTapOnCurrentThread()
+            self.setupEventTapOnCurrentThread(generation: generation)
         }
         thread.name = "dev.agy.desktop.eventtap"
         thread.qualityOfService = .userInteractive
         lock.lock()
-        self.tapThread = thread
-        lock.unlock()
-        thread.start()
+        if _tapGeneration == generation {
+            self.tapThread = thread
+            lock.unlock()
+            thread.start()
+        } else {
+            lock.unlock()
+        }
     }
 
     func stop() {
         lock.lock()
+        _tapGeneration &+= 1
+        _isStarting = false
         let tap = eventTap
         let rl = tapRunLoop
         let source = runLoopSource
@@ -189,6 +201,7 @@ final class SafetyMonitor {
 
         if let tap {
             CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
         }
         if let rl {
             if let source {
@@ -198,7 +211,7 @@ final class SafetyMonitor {
         }
     }
 
-    private func setupEventTapOnCurrentThread() {
+    private func setupEventTapOnCurrentThread(generation: UInt64) {
         let mask: CGEventMask =
             (1 << CGEventType.mouseMoved.rawValue) |
             (1 << CGEventType.leftMouseDown.rawValue) |
@@ -220,24 +233,41 @@ final class SafetyMonitor {
             userInfo: userInfo
         ) else {
             lock.lock()
-            _tapActive = false
+            if _tapGeneration == generation {
+                _tapActive = false
+                _isStarting = false
+                tapThread = nil
+            }
             lock.unlock()
             return
         }
 
         let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
         let rl = CFRunLoopGetCurrent()
-        CFRunLoopAddSource(rl, source, .commonModes)
-        CGEvent.tapEnable(tap: tap, enable: true)
 
         lock.lock()
+        guard _tapGeneration == generation else {
+            lock.unlock()
+            CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
+            return
+        }
+        CFRunLoopAddSource(rl, source, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
         eventTap = tap
         runLoopSource = source
         tapRunLoop = rl
         _tapActive = true
+        _isStarting = false
         lock.unlock()
 
-        CFRunLoopRun()
+        while true {
+            lock.lock()
+            let stillValid = (_tapGeneration == generation)
+            lock.unlock()
+            if !stillValid { break }
+            CFRunLoopRunInMode(.defaultMode, 0.25, false)
+        }
     }
 
     private func handleEvent(type: CGEventType, event: CGEvent) {

@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import CoreGraphics
 import AppKit
 
@@ -31,7 +32,32 @@ enum AgyPaths {
         }
         if !fm.fileExists(atPath: shotsDir.path) {
             try fm.createDirectory(at: shotsDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        } else {
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: shotsDir.path)
         }
+    }
+}
+
+// MARK: - Thread-safe Result Box for Semaphore Bridges
+
+final class LockedBox<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _value: T
+
+    init(_ initial: T) {
+        self._value = initial
+    }
+
+    func set(_ newValue: T) {
+        lock.lock()
+        _value = newValue
+        lock.unlock()
+    }
+
+    func get() -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return _value
     }
 }
 
@@ -40,15 +66,53 @@ enum AgyPaths {
 final class AgyConfigStore {
     static let shared = AgyConfigStore()
     private let lock = NSLock()
+    private struct FileStamp: Equatable {
+        let inode: UInt64
+        let size: Int64
+        let mtimeSec: Int
+        let mtimeNsec: Int
+    }
+    private var cachedDict: [String: Any]?
+    private var cachedStamp: FileStamp?
+    private var cachedCorrupt = false
     private init() {}
 
-    private func loadRawDict() -> [String: Any] {
-        let url = URL(fileURLWithPath: AgyPaths.configPath)
+    private func fileStamp(at path: String) -> FileStamp? {
+        var st = stat()
+        guard stat(path, &st) == 0 else { return nil }
+        return FileStamp(
+            inode: UInt64(st.st_ino),
+            size: st.st_size,
+            mtimeSec: st.st_mtimespec.tv_sec,
+            mtimeNsec: st.st_mtimespec.tv_nsec
+        )
+    }
+
+    private func loadRawDictLocked() -> (dict: [String: Any], corrupt: Bool) {
+        let path = AgyPaths.configPath
+        let stamp = fileStamp(at: path)
+        if let stamp, stamp == cachedStamp, let cached = cachedDict {
+            return (cached, cachedCorrupt)
+        }
+        if stamp == nil {
+            cachedStamp = nil
+            cachedDict = [:]
+            cachedCorrupt = false
+            return ([:], false)
+        }
+        let url = URL(fileURLWithPath: path)
         guard let data = try? Data(contentsOf: url),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return [:]
+            NSLog("AgyConfigStore: failed to parse %@; preserving existing file on disk", path)
+            cachedStamp = stamp
+            cachedDict = [:]
+            cachedCorrupt = true
+            return ([:], true)
         }
-        return obj
+        cachedStamp = stamp
+        cachedDict = obj
+        cachedCorrupt = false
+        return (obj, false)
     }
 
     private func saveSetting(key: String, value: Any) {
@@ -56,12 +120,20 @@ final class AgyConfigStore {
         defer { lock.unlock() }
         do {
             try AgyPaths.ensureDirectories()
-            var dict = loadRawDict()
+            let loaded = loadRawDictLocked()
+            if loaded.corrupt {
+                NSLog("AgyConfigStore: refusing to overwrite unparseable config at %@", AgyPaths.configPath)
+                return
+            }
+            var dict = loaded.dict
             dict[key] = value
             let data = try JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys])
             let url = URL(fileURLWithPath: AgyPaths.configPath)
             try data.write(to: url, options: .atomic)
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            cachedDict = dict
+            cachedCorrupt = false
+            cachedStamp = fileStamp(at: url.path)
         } catch {
             NSLog("AgyConfigStore save error: %@", error.localizedDescription)
         }
@@ -70,7 +142,7 @@ final class AgyConfigStore {
     var executionMode: String {
         lock.lock()
         defer { lock.unlock() }
-        let dict = loadRawDict()
+        let dict = loadRawDictLocked().dict
         if let m = (dict["execution_mode"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
            m == "agy" || m == "api" {
             return m
@@ -87,7 +159,7 @@ final class AgyConfigStore {
     var protectTerminals: Bool {
         lock.lock()
         defer { lock.unlock() }
-        let dict = loadRawDict()
+        let dict = loadRawDictLocked().dict
         if let b = dict["protect_terminals"] as? Bool { return b }
         return true
     }
@@ -99,7 +171,7 @@ final class AgyConfigStore {
     var pauseOnMouseMove: Bool {
         lock.lock()
         defer { lock.unlock() }
-        let dict = loadRawDict()
+        let dict = loadRawDictLocked().dict
         if let b = dict["pause_on_mouse_move"] as? Bool { return b }
         return true
     }
@@ -448,20 +520,18 @@ struct AnyCodable: Codable {
     var boolValue: Bool? { value as? Bool }
     var intValue: Int? {
         if let i = value as? Int { return i }
-        if let d = value as? Double { return Int(d) }
-        if let i64 = value as? Int64 { return Int(i64) }
+        if let d = value as? Double, d.isFinite, d >= Double(Int.min), d < Double(Int.max) { return Int(d) }
+        if let i64 = value as? Int64 { return Int(exactly: i64) }
         return nil
     }
     var uint32Value: UInt32? {
-        if let i = intValue, i >= 0 { return UInt32(i) }
-        return nil
+        intValue.flatMap { UInt32(exactly: $0) }
     }
     var int32Value: Int32? {
-        if let i = intValue { return Int32(i) }
-        return nil
+        intValue.flatMap { Int32(exactly: $0) }
     }
     var doubleValue: Double? {
-        if let d = value as? Double { return d }
+        if let d = value as? Double, d.isFinite { return d }
         if let i = value as? Int { return Double(i) }
         return nil
     }

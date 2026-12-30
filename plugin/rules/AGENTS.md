@@ -17,6 +17,6 @@ Check `desktop_status().execution_mode` before choosing how to run a multi-step 
 - Always obtain explicit user confirmation before destructive, irreversible, financial, security-policy, or external-communication actions (deleting files, payments, sending messages/emails/comments to other accounts).
 - If any `desktop_*` call returns `paused`, stop immediately and report `pause_reason` to the user. Never call `desktop_status(action: "resume")` automatically without user consent.
 - If a call returns `stale_ref`, re-run `desktop_snapshot` before retrying.
-- If a call returns `protected_app_blocked` (Terminal/iTerm2/Antigravity/VSCode/Cursor typing guard), do **not** pass `allow_protected: true` without explicit user approval.
+- If a call returns `protected_app_blocked` (Terminal/iTerm2/Antigravity/VSCode/Cursor/Warp/Ghostty/Kitty typing guard), do **not** pass `allow_protected: true` without explicit user approval.
 - Never attempt to read, guess, or bypass `AXSecureTextField` (`<redacted>`) password fields.
 - If `accessibility_granted` or `screen_recording_granted` is `false`, tell the user to grant the missing permission via the `AgyDesktop` menu bar icon and stop retrying failing calls.

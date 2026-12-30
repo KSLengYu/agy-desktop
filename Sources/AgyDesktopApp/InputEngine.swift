@@ -26,20 +26,34 @@ final class InputEngine {
     ]
 
     private let protectedAppNames: [String] = [
-        "terminal", "终端", "iterm2", "antigravity", "visual studio code", "cursor", "warp", "ghostty"
+        "terminal", "终端", "iterm2", "antigravity", "visual studio code", "cursor", "warp", "ghostty", "kitty"
     ]
 
-    private func ensureNotProtectedApp(allowProtected: Bool) throws {
-        guard AgyConfigStore.shared.protectTerminals && !allowProtected else { return }
-        guard let front = NSWorkspace.shared.frontmostApplication else { return }
-        let bid = front.bundleIdentifier ?? ""
-        let name = front.localizedName ?? ""
+    private func isProtectedApp(_ app: NSRunningApplication) -> (Bool, String) {
+        let bid = app.bundleIdentifier ?? ""
+        let name = app.localizedName ?? ""
         let nameLower = name.lowercased()
-        let isProtected = protectedBundleIds.contains(bid) || protectedAppNames.contains(where: { nameLower == $0 || nameLower.contains($0) })
-        if isProtected {
+        let hit = protectedBundleIds.contains(bid) || protectedAppNames.contains(where: { nameLower == $0 || nameLower.contains($0) })
+        return (hit, name.isEmpty ? bid : name)
+    }
+
+    private func ensureNotProtectedApp(allowProtected: Bool, targetPid: Int32? = nil) throws {
+        guard AgyConfigStore.shared.protectTerminals && !allowProtected else { return }
+        if let pid = targetPid, let targetApp = NSRunningApplication(processIdentifier: pid) {
+            let (blocked, label) = isProtectedApp(targetApp)
+            if blocked {
+                throw DesktopError(
+                    "protected_app_blocked",
+                    "Keyboard input into protected Terminal/IDE '\(label)' is blocked to prevent self-injection. Pass allow_protected=true or disable 'Protect Terminals & IDEs from Typing' in AgyDesktop menu bar."
+                )
+            }
+        }
+        guard let front = NSWorkspace.shared.frontmostApplication else { return }
+        let (blocked, label) = isProtectedApp(front)
+        if blocked {
             throw DesktopError(
                 "protected_app_blocked",
-                "Keyboard input into protected Terminal/IDE '\(name.isEmpty ? bid : name)' is blocked to prevent self-injection. Pass allow_protected=true or disable 'Protect Terminals & IDEs from Typing' in AgyDesktop menu bar."
+                "Keyboard input into protected Terminal/IDE '\(label)' is blocked to prevent self-injection. Pass allow_protected=true or disable 'Protect Terminals & IDEs from Typing' in AgyDesktop menu bar."
             )
         }
     }
@@ -99,8 +113,13 @@ final class InputEngine {
             if trimmed.hasPrefix("o"), let ocrRec = OCREngine.shared.resolveRef(trimmed) {
                 return (CGPoint(x: ocrRec.frame.midX, y: ocrRec.frame.midY), nil, ocrRec, ocrRec.windowBounds, ocrRec.windowId, ocrRec.pid)
             }
-            if let rec = try? AccessibilityEngine.shared.resolveRef(trimmed) {
+            do {
+                let rec = try AccessibilityEngine.shared.resolveRef(trimmed)
                 return (CGPoint(x: rec.frame.midX, y: rec.frame.midY), rec, nil, rec.windowBounds, rec.windowId, rec.pid)
+            } catch let err as DesktopError where err.code == "stale_ref" {
+                throw err
+            } catch {
+                // Fall through to OCR lookup for non-AX refs
             }
             if let ocrRec = OCREngine.shared.resolveRef(trimmed) {
                 return (CGPoint(x: ocrRec.frame.midX, y: ocrRec.frame.midY), nil, ocrRec, ocrRec.windowBounds, ocrRec.windowId, ocrRec.pid)
@@ -412,8 +431,10 @@ final class InputEngine {
 
         // Try strict background AXSetValue if requested
         if methodLower == "background", let ref, !clear, !pressEnter {
+            let rec = try? AccessibilityEngine.shared.resolveRef(ref)
+            try ensureNotProtectedApp(allowProtected: allowProtected, targetPid: rec?.pid)
             if AccessibilityEngine.shared.setElementValue(ref: ref, value: text) {
-                if let rec = try? AccessibilityEngine.shared.resolveRef(ref) {
+                if let rec {
                     let center = CGPoint(x: rec.frame.midX, y: rec.frame.midY)
                     OverlayManager.shared.moveCursor(to: center, label: "AGY · SetValue", duration: 0.14)
                     OverlayManager.shared.showClickRipple(at: center, elementRectQuartz: rec.frame, style: "ax")
@@ -502,54 +523,34 @@ final class InputEngine {
         }
 
         sendKey(keyCode: 9, flags: .maskCommand) // Cmd+V
-        try interruptibleSleep(0.035)
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { [weak self] in
-            guard let self else { return }
-            guard self.pasteGeneration == gen else { return }
-            let pb = NSPasteboard.general
-            guard pb.changeCount == expectedChangeCount else {
-                self.pendingSavedClipboard = nil
-                return
-            }
-            let savedItems = self.pendingSavedClipboard ?? []
-            self.pendingSavedClipboard = nil
-            pb.clearContents()
-            if !savedItems.isEmpty {
-                var newItems: [NSPasteboardItem] = []
-                for entries in savedItems {
-                    let item = NSPasteboardItem()
-                    for (t, data) in entries {
-                        item.setData(data, forType: t)
-                    }
-                    newItems.append(item)
+        defer {
+            let restoreGen = gen
+            let restoreChangeCount = expectedChangeCount
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { [weak self] in
+                guard let self else { return }
+                guard self.pasteGeneration == restoreGen else { return }
+                let pb = NSPasteboard.general
+                guard pb.changeCount == restoreChangeCount else {
+                    self.pendingSavedClipboard = nil
+                    return
                 }
-                pb.writeObjects(newItems)
+                let savedItems = self.pendingSavedClipboard ?? []
+                self.pendingSavedClipboard = nil
+                pb.clearContents()
+                if !savedItems.isEmpty {
+                    var newItems: [NSPasteboardItem] = []
+                    for entries in savedItems {
+                        let item = NSPasteboardItem()
+                        for (t, data) in entries {
+                            item.setData(data, forType: t)
+                        }
+                        newItems.append(item)
+                    }
+                    pb.writeObjects(newItems)
+                }
             }
         }
-    }
-
-    private func typeUnicodeEvents(_ text: String) throws {
-        let utf16 = Array(text.utf16)
-        let chunkSize = 16
-        var idx = 0
-        while idx < utf16.count {
-            try ensureNotPaused()
-            let end = min(utf16.count, idx + chunkSize)
-            var slice = Array(utf16[idx..<end])
-            if let down = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: true) {
-                down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
-                tag(down)
-                down.post(tap: .cghidEventTap)
-            }
-            if let up = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: false) {
-                up.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
-                tag(up)
-                up.post(tap: .cghidEventTap)
-            }
-            idx = end
-            Thread.sleep(forTimeInterval: 0.015)
-        }
+        try interruptibleSleep(0.035)
     }
 
     private func typePhysicalASCIIOrUnicode(_ text: String) throws {
@@ -726,10 +727,21 @@ final class InputEngine {
 
         let steps = 12
         let stepDelay = max(0.01, Double(max(120, min(2000, durationMs))) / 1000.0 / Double(steps))
+        var currentPt = p1
+        var released = false
+        defer {
+            if !released {
+                if let up = CGEvent(mouseEventSource: eventSource, mouseType: .leftMouseUp, mouseCursorPosition: currentPt, mouseButton: .left) {
+                    tag(up)
+                    up.post(tap: .cghidEventTap)
+                }
+            }
+        }
         for i in 1...steps {
             try ensureNotPaused()
             let t = CGFloat(i) / CGFloat(steps)
             let pt = CGPoint(x: p1.x + (p2.x - p1.x) * t, y: p1.y + (p2.y - p1.y) * t)
+            currentPt = pt
             OverlayManager.shared.moveCursor(to: pt, label: "AGY · Drag", duration: stepDelay)
             if let dragEv = CGEvent(mouseEventSource: eventSource, mouseType: .leftMouseDragged, mouseCursorPosition: pt, mouseButton: .left) {
                 tag(dragEv)
@@ -738,13 +750,14 @@ final class InputEngine {
             Thread.sleep(forTimeInterval: stepDelay)
         }
 
+        released = true
         if let up = CGEvent(mouseEventSource: eventSource, mouseType: .leftMouseUp, mouseCursorPosition: p2, mouseButton: .left) {
             tag(up)
             up.post(tap: .cghidEventTap)
         }
         OverlayManager.shared.showClickRipple(at: p2, style: "left")
 
-        if restoreCursor, let saved = savedPos {
+        if restoreCursor, !SafetyMonitor.shared.isPaused, let saved = savedPos {
             SafetyMonitor.shared.recordWarp()
             CGWarpMouseCursorPosition(saved)
         }
@@ -768,7 +781,10 @@ final class InputEngine {
         modifiers: [String]? = nil,
         windowId: UInt32? = nil
     ) throws -> [String: AnyCodable] {
-        try ensureNotPaused()
+        // Only press events are blocked when paused; release events must stay allowed to prevent stuck buttons.
+        if isDown {
+            try ensureNotPaused()
+        }
         try AccessibilityEngine.shared.requireTrusted()
 
         let resolved = try resolveTarget(ref: ref, x: x, y: y, coordSpace: coordSpace, windowId: windowId)
@@ -814,7 +830,10 @@ final class InputEngine {
     }
 
     func keyState(isDown: Bool, key: String, modifiers: [String]? = nil, allowProtected: Bool = false) throws -> [String: AnyCodable] {
-        try ensureNotPaused()
+        // Allow key_up while paused so emergency stop cleanup can release held keys.
+        if isDown {
+            try ensureNotPaused()
+        }
         try AccessibilityEngine.shared.requireTrusted()
         if isDown {
             let norm = key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -888,7 +907,7 @@ final class InputEngine {
         let batchSavedPos = CGEvent(source: nil)?.location
         var didMoveMouse = false
         defer {
-            if didMoveMouse, let saved = batchSavedPos {
+            if didMoveMouse, !SafetyMonitor.shared.isPaused, let saved = batchSavedPos {
                 SafetyMonitor.shared.recordWarp()
                 CGWarpMouseCursorPosition(saved)
             }
@@ -968,7 +987,7 @@ final class InputEngine {
                     fromX: fx, fromY: fy, toX: tx, toY: ty,
                     coordSpace: step.string("coord_space") ?? "global",
                     windowId: step.uint32("window_id"),
-                    durationMs: step.int("duration_ms") ?? 350,
+                    durationMs: step.int("duration_ms") ?? 220,
                     restoreCursor: false
                 )
                 didMoveMouse = true

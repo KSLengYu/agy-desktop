@@ -130,19 +130,27 @@ export function normalizeHotkey(keys) {
   return { key, modifiers };
 }
 
+function finiteNumber(value, fallback) {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
 function readConfigFile() {
   try {
-    if (!fs.existsSync(CONFIG_PATH)) return {};
+    if (!fs.existsSync(CONFIG_PATH)) return { config: {}, error: null };
     const raw = fs.readFileSync(CONFIG_PATH, "utf8");
     const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object" ? parsed : {};
-  } catch {
-    return {};
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { config: {}, error: "Config file must contain a JSON object" };
+    }
+    return { config: parsed, error: null };
+  } catch (err) {
+    return { config: {}, error: err instanceof Error ? err.message : String(err) };
   }
 }
 
 export function loadAutopilotConfig() {
-  const fileCfg = readConfigFile();
+  const { config: fileCfg, error: configError } = readConfigFile();
   const envKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || "";
   const fileKey = typeof fileCfg.api_key === "string" ? fileCfg.api_key.trim() : "";
   const apiKey = envKey || fileKey;
@@ -172,13 +180,14 @@ export function loadAutopilotConfig() {
     thinkingLevel,
     apiBase,
     executionMode,
-    configPath: CONFIG_PATH
+    configPath: CONFIG_PATH,
+    configError
   };
 }
 
 export function getAutopilotStatus() {
   const cfg = loadAutopilotConfig();
-  return {
+  const status = {
     configured: Boolean(cfg.apiKey),
     source: cfg.source,
     execution_mode: cfg.executionMode,
@@ -186,6 +195,10 @@ export function getAutopilotStatus() {
     default_thinking_level: cfg.thinkingLevel,
     config_path: cfg.configPath
   };
+  if (cfg.configError) {
+    status.config_error = cfg.configError;
+  }
+  return status;
 }
 
 function buildTools() {
@@ -229,8 +242,8 @@ function buildTools() {
 }
 
 function denormalizePoint(x, y, bounds) {
-  const nx = Math.max(0, Math.min(1000, Number(x ?? 0)));
-  const ny = Math.max(0, Math.min(1000, Number(y ?? 0)));
+  const nx = Math.max(0, Math.min(1000, finiteNumber(x, 0)));
+  const ny = Math.max(0, Math.min(1000, finiteNumber(y, 0)));
   return {
     x: bounds.x + (nx / 1000) * bounds.width,
     y: bounds.y + (ny / 1000) * bounds.height
@@ -311,7 +324,12 @@ async function callGeminiInteractions({ apiBase, apiKey, body, timeoutMs }) {
         err.code = `gemini_http_${resp.status}`;
         throw err;
       }
-      return json || {};
+      if (!json || typeof json !== "object") {
+        const parseErr = new Error(`Gemini Interactions API returned non-JSON HTTP ${resp.status} body: ${text.slice(0, 200)}`);
+        parseErr.code = "gemini_invalid_response";
+        throw parseErr;
+      }
+      return json;
     } catch (err) {
       if (err && err.name === "AbortError") {
         const timeoutErr = new Error(`Gemini Interactions API timeout after ${timeoutMs}ms`);
@@ -325,7 +343,20 @@ async function callGeminiInteractions({ apiBase, apiKey, body, timeoutMs }) {
   }
 }
 
+async function checkPausedState(callDaemon, state) {
+  const st = await callDaemon("status", {}, 5000);
+  if (st && st.ok && st.result?.paused) {
+    state.didPause = true;
+    const err = new Error(st.result.pause_reason || "Paused");
+    err.code = "paused";
+    err.pauseReason = st.result.pause_reason || "Paused";
+    throw err;
+  }
+}
+
 async function captureFrame(callDaemon, state) {
+  await checkPausedState(callDaemon, state);
+
   if (state.scope !== "display" && (state.windowId || state.app)) {
     const winParams = {
       include_popups: true,
@@ -333,16 +364,19 @@ async function captureFrame(callDaemon, state) {
       format: "png",
       grid: false,
       annotate: false,
-      return_image: true
+      return_image: true,
+      check_paused: true
     };
     if (state.windowId) winParams.window_id = state.windowId;
     else if (state.app) winParams.app = state.app;
 
     const resp = await callDaemon("screenshot", winParams, 15000);
     if (resp.ok && resp.result) {
+      await checkPausedState(callDaemon, state);
       return resp.result;
     }
     if (isPausedError(resp)) {
+      state.didPause = true;
       const err = new Error(resp.error.message || "Paused");
       err.code = "paused";
       err.pauseReason = resp.error.message;
@@ -359,10 +393,12 @@ async function captureFrame(callDaemon, state) {
     format: "png",
     grid: false,
     annotate: false,
-    return_image: true
+    return_image: true,
+    check_paused: true
   }, 15000);
 
   if (isPausedError(dispResp)) {
+    state.didPause = true;
     const err = new Error(dispResp.error.message || "Paused");
     err.code = "paused";
     err.pauseReason = dispResp.error.message;
@@ -371,6 +407,7 @@ async function captureFrame(callDaemon, state) {
   if (!dispResp.ok || !dispResp.result) {
     throw new Error(dispResp?.error?.message || "Display screenshot failed");
   }
+  await checkPausedState(callDaemon, state);
   return dispResp.result;
 }
 
@@ -422,7 +459,7 @@ async function executeDesktopCall(callDaemon, name, args, state) {
     }
     case "long_press": {
       const pt = denormalizePoint(args.x, args.y, bounds);
-      const seconds = Number(args.seconds ?? 1.2);
+      const seconds = finiteNumber(args.seconds, 1.2);
       const holdMs = Math.max(200, Math.min(5000, Math.round(seconds * 1000)));
       state.didMoveMouse = true;
       resp = await callDaemon("click", {
@@ -440,18 +477,26 @@ async function executeDesktopCall(callDaemon, name, args, state) {
     }
     case "mouse_down": {
       const pt = denormalizePoint(args.x, args.y, bounds);
+      const button = args.button || "left";
       state.didMoveMouse = true;
       resp = await callDaemon("mouse_down", {
-        x: pt.x, y: pt.y, coord_space: "global", button: args.button || "left"
+        x: pt.x, y: pt.y, coord_space: "global", button
       }, 15000);
+      if (resp && resp.ok) {
+        state.heldButtons.set(button, { x: pt.x, y: pt.y });
+      }
       break;
     }
     case "mouse_up": {
       const pt = denormalizePoint(args.x, args.y, bounds);
+      const button = args.button || "left";
       state.didMoveMouse = true;
       resp = await callDaemon("mouse_up", {
-        x: pt.x, y: pt.y, coord_space: "global", button: args.button || "left"
+        x: pt.x, y: pt.y, coord_space: "global", button
       }, 15000);
+      if (resp && resp.ok) {
+        state.heldButtons.delete(button);
+      }
       break;
     }
     case "type": {
@@ -461,7 +506,10 @@ async function executeDesktopCall(callDaemon, name, args, state) {
         const clk = await callDaemon("click", {
           x: pt.x, y: pt.y, coord_space: "global", button: "left", count: 1, mode: "foreground", restore_cursor: false
         }, 15000);
-        if (isPausedError(clk)) return { paused: true, pauseReason: clk.error.message };
+        if (isPausedError(clk)) {
+          state.didPause = true;
+          return { paused: true, pauseReason: clk.error.message };
+        }
         if (!clk.ok) return { error: clk.error?.message || "Click before type failed" };
         await sleep(40);
       }
@@ -486,7 +534,7 @@ async function executeDesktopCall(callDaemon, name, args, state) {
       const pt = (args.x !== undefined && args.y !== undefined)
         ? denormalizePoint(args.x, args.y, bounds)
         : null;
-      const mag = Math.max(20, Math.min(1500, Number(args.magnitude_in_pixels ?? 300)));
+      const mag = Math.max(20, Math.min(1500, finiteNumber(args.magnitude_in_pixels, 300)));
       const dir = String(args.direction || "down").toLowerCase();
       let dx = 0;
       let dy = 0;
@@ -512,11 +560,17 @@ async function executeDesktopCall(callDaemon, name, args, state) {
     case "key_down": {
       const key = normalizeSingleKey(args.key);
       resp = await callDaemon("key_down", { key }, 15000);
+      if (resp && resp.ok && key) {
+        state.heldKeys.add(key);
+      }
       break;
     }
     case "key_up": {
       const key = normalizeSingleKey(args.key);
       resp = await callDaemon("key_up", { key }, 15000);
+      if (resp && resp.ok && key) {
+        state.heldKeys.delete(key);
+      }
       break;
     }
     case "hotkey": {
@@ -528,7 +582,7 @@ async function executeDesktopCall(callDaemon, name, args, state) {
       break;
     }
     case "wait": {
-      const ms = Math.max(50, Math.min(5000, Math.round(Number(args.seconds ?? 1) * 1000)));
+      const ms = Math.max(50, Math.min(5000, Math.round(finiteNumber(args.seconds, 1) * 1000)));
       await sleep(ms);
       resultMeta = { ok: true, waited_ms: ms };
       return resultMeta;
@@ -552,6 +606,7 @@ async function executeDesktopCall(callDaemon, name, args, state) {
   }
 
   if (isPausedError(resp)) {
+    state.didPause = true;
     return { paused: true, pauseReason: resp.error.message };
   }
   if (!resp || !resp.ok) {
@@ -578,17 +633,23 @@ export async function runAutopilot(params = {}, callDaemon) {
 
   const model = String(params.model || cfg.model || DEFAULT_MODEL).trim();
   const thinkingLevel = String(params.thinking_level || cfg.thinkingLevel || DEFAULT_THINKING_LEVEL).trim();
-  const maxSteps = Math.max(1, Math.min(40, Number(params.max_steps ?? 15)));
-  const timeoutSec = Math.max(10, Math.min(240, Number(params.timeout_sec ?? 90)));
+  const maxSteps = Math.max(1, Math.min(40, Math.floor(finiteNumber(params.max_steps, 15))));
+  const timeoutSec = Math.max(10, Math.min(240, finiteNumber(params.timeout_sec, 90)));
   const deadline = Date.now() + timeoutSec * 1000;
 
+  const pendingMeta = isResume && params.pending_call && typeof params.pending_call === "object"
+    ? params.pending_call
+    : {};
   const state = {
-    app: params.app ? String(params.app).trim() : null,
-    windowId: params.window_id ? Number(params.window_id) : null,
-    scope: params.scope || "auto",
+    app: params.app ? String(params.app).trim() : (pendingMeta.app ? String(pendingMeta.app).trim() : null),
+    windowId: params.window_id ? Number(params.window_id) : (pendingMeta.window_id ? Number(pendingMeta.window_id) : null),
+    scope: params.scope || pendingMeta.scope || "auto",
     lastCaptureBounds: null,
     lastScreenshotPath: null,
-    didMoveMouse: false
+    didMoveMouse: false,
+    didPause: false,
+    heldButtons: new Map(),
+    heldKeys: new Set()
   };
 
   const trace = [];
@@ -714,6 +775,8 @@ export async function runAutopilot(params = {}, callDaemon) {
         body.previous_interaction_id = interactionId;
       }
 
+      await checkPausedState(callDaemon, state);
+
       interaction = await callGeminiInteractions({
         apiBase: cfg.apiBase,
         apiKey: cfg.apiKey,
@@ -764,7 +827,11 @@ export async function runAutopilot(params = {}, callDaemon) {
             pending_call: {
               call_id: call.id,
               name: call.name,
-              arguments: args
+              arguments: args,
+              scope: state.scope,
+              app: state.app,
+              window_id: state.windowId,
+              capture_bounds: state.lastCaptureBounds
             },
             model,
             steps_executed: stepsExecuted,
@@ -826,6 +893,7 @@ export async function runAutopilot(params = {}, callDaemon) {
     };
   } catch (err) {
     if (err && err.code === "paused") {
+      state.didPause = true;
       return {
         status: "paused",
         pause_reason: err.pauseReason || err.message,
@@ -854,7 +922,15 @@ export async function runAutopilot(params = {}, callDaemon) {
       last_screenshot_path: state.lastScreenshotPath
     };
   } finally {
-    if (state.didMoveMouse && savedCursor) {
+    for (const key of state.heldKeys) {
+      await callDaemon("key_up", { key }, 3000).catch(() => {});
+    }
+    state.heldKeys.clear();
+    for (const [button, pos] of state.heldButtons.entries()) {
+      await callDaemon("mouse_up", { x: pos.x, y: pos.y, coord_space: "global", button }, 3000).catch(() => {});
+    }
+    state.heldButtons.clear();
+    if (state.didMoveMouse && !state.didPause && savedCursor) {
       await callDaemon("cursor_restore", { x: savedCursor.x, y: savedCursor.y }, 3000).catch(() => {});
     }
   }

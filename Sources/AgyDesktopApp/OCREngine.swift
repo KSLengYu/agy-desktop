@@ -79,6 +79,9 @@ final class OCREngine {
         try handler.perform([request])
 
         guard let observations = request.results, !observations.isEmpty else {
+            lock.lock()
+            ocrRefMap.removeAll()
+            lock.unlock()
             return ([], [])
         }
 

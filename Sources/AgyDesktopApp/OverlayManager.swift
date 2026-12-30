@@ -464,6 +464,7 @@ final class OverlayManager {
         panel.backgroundColor = .clear
         panel.hasShadow = false
         panel.ignoresMouseEvents = false
+        panel.isReleasedWhenClosed = false
         panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 3)
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         panel.alphaValue = 0
@@ -619,7 +620,7 @@ final class OverlayManager {
 
     func updateStatus(_ text: String) {
         DispatchQueue.main.async {
-            guard self.isOverlayEnabled else { return }
+            guard self.isOverlayEnabled && !self.isPaused else { return }
             self.fadeWorkItem?.cancel()
             self.hudStatusText = text
             self.showHUD()

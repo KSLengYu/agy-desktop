@@ -141,8 +141,19 @@ final class WindowManager {
 
         var appURL: URL?
         if trimmed.contains("/") {
-            let candidate = URL(fileURLWithPath: trimmed)
-            if FileManager.default.fileExists(atPath: candidate.path) {
+            let candidate = URL(fileURLWithPath: trimmed).standardizedFileURL.resolvingSymlinksInPath()
+            let allowedRoots = [
+                "/Applications",
+                "/System/Applications",
+                "/System/Library/CoreServices",
+                FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path
+            ].map { URL(fileURLWithPath: $0).standardizedFileURL.resolvingSymlinksInPath().path }
+            let pathStr = candidate.path
+            let isInAllowedDir = allowedRoots.contains { root in pathStr.hasPrefix(root + "/") }
+            guard candidate.pathExtension.lowercased() == "app" && isInAllowedDir else {
+                throw DesktopError("invalid_app_path", "App path must be a .app bundle inside /Applications, /System/Applications, /System/Library/CoreServices, or ~/Applications")
+            }
+            if FileManager.default.fileExists(atPath: pathStr) {
                 appURL = candidate
             }
         }
@@ -164,37 +175,44 @@ final class WindowManager {
             let config = NSWorkspace.OpenConfiguration()
             config.activates = activate
             let sem = DispatchSemaphore(value: 0)
-            var launchedApp: NSRunningApplication?
-            var launchError: Error?
+            let box = LockedBox<(NSRunningApplication?, Error?)?>(nil)
             NSWorkspace.shared.openApplication(at: url, configuration: config) { app, err in
-                launchedApp = app
-                launchError = err
+                box.set((app, err))
                 sem.signal()
             }
-            _ = sem.wait(timeout: .now() + 8.0)
-            if let launchError {
-                throw DesktopError("open_app_failed", launchError.localizedDescription)
+            let waited = sem.wait(timeout: .now() + 8.0)
+            if waited == .timedOut {
+                throw DesktopError("open_app_timeout", "Timed out launching \(url.lastPathComponent)")
             }
-            if let launchedApp {
-                return [
-                    "app": AnyCodable(launchedApp.localizedName ?? trimmed),
-                    "bundle_id": AnyCodable(launchedApp.bundleIdentifier ?? ""),
-                    "pid": AnyCodable(Int(launchedApp.processIdentifier)),
-                    "already_running": AnyCodable(false)
-                ]
+            if let outcome = box.get() {
+                if let launchError = outcome.1 {
+                    throw DesktopError("open_app_failed", launchError.localizedDescription)
+                }
+                if let launchedApp = outcome.0 {
+                    return [
+                        "app": AnyCodable(launchedApp.localizedName ?? trimmed),
+                        "bundle_id": AnyCodable(launchedApp.bundleIdentifier ?? ""),
+                        "pid": AnyCodable(Int(launchedApp.processIdentifier)),
+                        "already_running": AnyCodable(false)
+                    ]
+                }
             }
         }
 
         // Fallback: /usr/bin/open -a
+        guard !trimmed.hasPrefix("-") else {
+            throw DesktopError("invalid_params", "Invalid app name '\(trimmed)'")
+        }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
         proc.arguments = activate ? ["-a", trimmed] : ["-g", "-a", trimmed]
         let errPipe = Pipe()
         proc.standardError = errPipe
         try proc.run()
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
         if proc.terminationStatus != 0 {
-            let msg = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "open -a failed"
+            let msg = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "open -a failed"
             throw DesktopError("open_app_failed", msg)
         }
         Thread.sleep(forTimeInterval: 0.35)
@@ -223,8 +241,14 @@ final class WindowManager {
 
         if AXIsProcessTrusted() {
             if let axWin = AccessibilityEngine.shared.resolveAXWindow(for: target) {
-                AXUIElementSetAttributeValue(axWin, kAXMainAttribute as CFString, kCFBooleanTrue)
-                AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
+                let mainErr = AXUIElementSetAttributeValue(axWin, kAXMainAttribute as CFString, kCFBooleanTrue)
+                if mainErr != .success {
+                    NSLog("WindowManager.focusWindow: kAXMainAttribute failed (%d) on %@ (%u)", mainErr.rawValue, target.app, target.windowId)
+                }
+                let raiseErr = AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
+                if raiseErr != .success {
+                    NSLog("WindowManager.focusWindow: kAXRaiseAction failed (%d) on %@ (%u)", raiseErr.rawValue, target.app, target.windowId)
+                }
             }
         }
 
@@ -251,17 +275,33 @@ final class WindowManager {
             throw DesktopError("ax_window_not_found", "Could not resolve AXWindow for \(target.app) (\(target.windowId))")
         }
 
+        var axErrors: [String] = []
+        var attempted = 0
         if x != nil || y != nil {
+            attempted += 1
             var pos = CGPoint(x: x ?? target.bounds.x, y: y ?? target.bounds.y)
             if let axVal = AXValueCreate(.cgPoint, &pos) {
-                AXUIElementSetAttributeValue(axWin, kAXPositionAttribute as CFString, axVal)
+                let err = AXUIElementSetAttributeValue(axWin, kAXPositionAttribute as CFString, axVal)
+                if err != .success {
+                    axErrors.append("position AXError \(err.rawValue)")
+                }
             }
         }
         if width != nil || height != nil {
+            attempted += 1
             var sz = CGSize(width: max(80, width ?? target.bounds.width), height: max(60, height ?? target.bounds.height))
             if let axVal = AXValueCreate(.cgSize, &sz) {
-                AXUIElementSetAttributeValue(axWin, kAXSizeAttribute as CFString, axVal)
+                let err = AXUIElementSetAttributeValue(axWin, kAXSizeAttribute as CFString, axVal)
+                if err != .success {
+                    axErrors.append("size AXError \(err.rawValue)")
+                }
             }
+        }
+        if attempted > 0 && axErrors.count == attempted {
+            throw DesktopError("ax_move_resize_failed", "Failed to move/resize \(target.app) (\(target.windowId)): \(axErrors.joined(separator: ", "))")
+        }
+        if !axErrors.isEmpty {
+            NSLog("WindowManager.moveResizeWindow partial failure on %@ (%u): %@", target.app, target.windowId, axErrors.joined(separator: ", "))
         }
 
         Thread.sleep(forTimeInterval: 0.08)
